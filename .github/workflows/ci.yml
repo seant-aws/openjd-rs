@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, release, "patch_*"]
+    branches: [main, rt-ci, release, "patch_*"]
 
 # Cancel in-progress runs on PR pushes to save CI minutes and avoid cache-save
 # races (two concurrent runs trying to save to the same cache key). Pushes to
