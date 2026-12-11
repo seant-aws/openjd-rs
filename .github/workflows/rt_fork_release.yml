@@ -1,0 +1,159 @@
+# Fork testing only: never propose this file upstream.
+#
+# A stand-in for the `release-plz-release`, `release-train-dispatch` and "released" notify steps of
+# release-plz.yml, so a fork can run the release train end to end from openjd-rs without crates.io. release-plz.yml
+# only publishes on a push to `main` in OpenJobDescription/openjd-rs; a fork's Release PR merges into its default
+# branch (rt-ci) instead, and this workflow acts on that push:
+#   1. For every publishable crate whose version changed in the pushed commit (the merged Release PR), create the
+#      tag <crate>-v<version> and a GitHub prerelease at that commit. Nothing is published to crates.io.
+#   2. Dispatch release_train.yml on <owner>/openjd-model-for-python (default branch rt-ci) when a crate it builds on
+#      was released. The crates.io wait is skipped: the fork's versions never appear there. The model's train then
+#      bumps to the newest versions crates.io has, which are upstream's, not this fork's.
+#   3. Post `released` per crate (and `workflow_error` on a failure) to the release train's Slack webhook.
+name: "Release (fork stand-in)"
+
+on:
+  push:
+    branches: [rt-ci]
+
+permissions: {}
+
+concurrency:
+  group: rt-fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Tag and release the bumped crates (no crates.io)
+    if: ${{ github.repository_owner != 'OpenJobDescription' && vars.RELEASE_TRAIN_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      # Create the tags and GitHub Releases.
+      contents: write
+    timeout-minutes: 15
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created }}
+      releases: ${{ steps.release.outputs.releases }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Create tags and prereleases for the bumped crates
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Publishable crates as name<TAB>version, from cargo's own view of the workspace.
+          crates() {
+            cargo metadata --no-deps --format-version 1 --manifest-path "$1/Cargo.toml" |
+              jq -r '.packages[] | select(.publish == null or .publish != []) | "\(.name)\t\(.version)"' | sort
+          }
+          if ! git rev-parse -q --verify HEAD^ >/dev/null; then
+            echo "::notice::The pushed commit has no parent in this checkout; nothing to release."
+            echo "releases_created=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git worktree add -q --detach "$RUNNER_TEMP/before" HEAD^
+          crates "$RUNNER_TEMP/before" >"$RUNNER_TEMP/before.tsv"
+          crates . >"$RUNNER_TEMP/after.tsv"
+          # Crates whose version differs from the parent commit's (new crates count as released).
+          comm -13 "$RUNNER_TEMP/before.tsv" "$RUNNER_TEMP/after.tsv" >"$RUNNER_TEMP/bumped.tsv"
+          releases='[]'
+          while IFS=$'\t' read -r name version; do
+            [[ "$name" =~ ^[a-z0-9_-]{1,64}$ && "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || continue
+            tag="$name-v$version"
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              echo "::notice::$tag already exists; not released again."
+              continue
+            fi
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease \
+              --title "$name $version (fork test)" \
+              --notes "Fork stand-in for the release-plz release of $name $version. Not published to crates.io."
+            echo "Released $name $version: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag"
+            releases=$(jq -c --arg n "$name" --arg v "$version" --arg t "$tag" \
+              '. + [{package_name: $n, version: $v, tag: $t}]' <<<"$releases")
+          done <"$RUNNER_TEMP/bumped.tsv"
+          if [ "$releases" = '[]' ]; then
+            echo "No crate version changed in this commit; nothing to release."
+            echo "releases_created=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "releases_created=true" >>"$GITHUB_OUTPUT"
+            echo "releases=$releases" >>"$GITHUB_OUTPUT"
+          fi
+
+  release-train-dispatch:
+    name: Start the openjd-model release train
+    needs: release
+    if: ${{ needs.release.outputs.releases_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch the openjd-model-for-python release train
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TRAIN_DISPATCH_TOKEN }}
+          RELEASES_JSON: ${{ needs.release.outputs.releases }}
+          TARGET: ${{ github.repository_owner }}/openjd-model-for-python
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::RELEASE_TRAIN_DISPATCH_TOKEN is not set; $TARGET picks the release up on its own schedule."
+            exit 0
+          fi
+          mapfile -t crates < <(jq -r '.[]
+            | select(.package_name == "openjd-model" or .package_name == "openjd-expr" or .package_name == "openjd-sessions")
+            | "\(.package_name)/\(.version)"' <<<"$RELEASES_JSON")
+          if [ "${#crates[@]}" -eq 0 ]; then
+            echo "::notice::No crate openjd-model-for-python builds on was released; nothing to dispatch."
+            exit 0
+          fi
+          echo "::notice::Fork stand-in: ${crates[*]} are not on crates.io; the model's train bumps to the newest versions crates.io has."
+          if gh workflow run release_train.yml --repo "$TARGET" --ref rt-ci; then
+            echo "Started the release train of $TARGET for: ${crates[*]}"
+          else
+            echo "::warning::Could not dispatch release_train.yml in $TARGET."
+          fi
+
+  notify:
+    name: Notify Slack
+    needs: [release, release-train-dispatch]
+    if: >-
+      ${{ always() && github.repository_owner != 'OpenJobDescription' && vars.RELEASE_TRAIN_ENABLED == 'true' &&
+      (needs.release.outputs.releases_created == 'true' || contains(needs.*.result, 'failure')) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    env:
+      RT_SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
+    steps:
+      - name: Checkout the notify script
+        uses: actions/checkout@v7.0.1
+        with:
+          sparse-checkout: .github/workflows/scripts
+          persist-credentials: false
+      - name: "Notify: released"
+        if: ${{ needs.release.outputs.releases_created == 'true' }}
+        continue-on-error: true
+        env:
+          RELEASES_JSON: ${{ needs.release.outputs.releases }}
+        run: |
+          set -uo pipefail
+          jq -r '.[] | "\(.package_name)\t\(.version)\t\(.tag)"' <<<"$RELEASES_JSON" |
+          while IFS=$'\t' read -r name version tag; do
+            [[ "$name" =~ ^[a-z0-9_-]{1,64}$ && "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ &&
+               "$tag" =~ ^[A-Za-z0-9._-]{1,100}$ ]] || continue
+            bash .github/workflows/scripts/rt_notify.sh released "Released $name $version" "$version" \
+              released "fork stand-in released $name $version (not on crates.io)" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag"
+          done
+          exit 0
+      - name: "Notify: workflow error"
+        if: ${{ contains(needs.*.result, 'failure') }}
+        continue-on-error: true
+        run: |
+          bash .github/workflows/scripts/rt_notify.sh workflow_error "$GITHUB_REPOSITORY: fork release failed" "" \
+            failed "fork stand-in release failed" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
