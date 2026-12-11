@@ -14,10 +14,11 @@
 #
 # Notifications:
 #   The notify job posts neutral event fields {event, title, repo, version,
-#   status, reason, link} to the release train's Slack Workflow webhook
-#   (secret SLACK_WEBHOOK_URL): release_pr_opened, released and
-#   workflow_error. A post never fails the workflow, and the webhook URL is
-#   never printed. Without the secret nothing is posted.
+#   status, reason, link, action} to the release train's Slack Workflow
+#   webhook (secret SLACK_WEBHOOK_URL): release_pr_opened, released (one post
+#   per release, listing every crate) and workflow_error. A post never fails
+#   the workflow, and the webhook URL is never printed. Without the secret
+#   nothing is posted.
 #
 # Fork testing:
 #   The Release PR job and the notify job also run in a fork whose repository
@@ -259,18 +260,9 @@ jobs:
         continue-on-error: true
         env:
           RELEASES_JSON: ${{ needs.release-plz-release.outputs.releases }}
-        run: |
-          set -uo pipefail
-          # One post per released crate; `releases` is a JSON array of { package_name, tag, version, ... }.
-          jq -r '.[] | "\(.package_name)\t\(.version)\t\(.tag)"' <<<"$RELEASES_JSON" |
-          while IFS=$'\t' read -r name version tag; do
-            [[ "$name" =~ ^[a-z0-9_-]{1,64}$ && "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ &&
-               "$tag" =~ ^[A-Za-z0-9._-]{1,100}$ ]] || continue
-            bash .github/workflows/scripts/rt_notify.sh released "Released $name $version" "$version" \
-              released "release-plz published $name $version" \
-              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag"
-          done
-          exit 0
+        # One post for the whole release, listing every crate; `releases` is a JSON array of
+        # { package_name, tag, version, ... }.
+        run: bash .github/workflows/scripts/rt_notify.sh released_crates "release-plz published" ""
       - name: "Notify: workflow error"
         if: ${{ contains(needs.*.result, 'failure') }}
         continue-on-error: true
