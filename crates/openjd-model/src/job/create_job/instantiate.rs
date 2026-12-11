@@ -11,51 +11,41 @@ use openjd_expr::symbol_table::SymbolTable;
 use crate::error::{path_field, path_index, ModelError, PathElement, ValidationErrors};
 use crate::job;
 use crate::template;
-use crate::template::validate_v2023_09::helpers::{check_capability_name, CapabilityKind};
-use crate::template::validate_v2023_09::EffectiveLimits;
 use openjd_expr::ExpressionError;
 
 use super::ranges;
 
-/// Template Schemas §3.3.2: an attribute's `anyOf` or `allOf` holds at
-/// most 50 values.
-const MAX_ATTRIBUTE_VALUES: usize = 50;
-
-/// Instantiate a StepTemplate into a Step.
+/// Instantiate a StepTemplate into a Step, the `step_index`th of `sub`'s
+/// Job Template.
 ///
 /// The step's carried-forward resolved-value checks — and its `let`
-/// bindings, step-level and script/environment-level — report into
-/// `check_errors`, which `create_job` threads through every step and job
-/// environment and converts into one `ModelValidation` error at the end
-/// (whole-template aggregation, as pass 8 reports). Resolution failures
-/// that leave the step uninstantiable — host requirements, the
-/// parameter space — are returned as `Err` and abort job creation
-/// immediately.
+/// bindings, step-level and script/environment-level — are filed in
+/// `staged` under [`Stage::Validation`](super::staged::Stage::Validation),
+/// with the rest of job creation's errors (whole-template aggregation, as
+/// pass 8 reports). Resolution failures that leave the step
+/// uninstantiable — host requirements, the parameter space — are returned
+/// as `Err` and abort job creation immediately.
+///
+/// Returns the Step, with its symbol table left for [`finish_step`] once
+/// its Environments are decided, and its
+/// [`StepState`](super::env_params::StepState) for §7.4.1's steps.
 ///
 /// Returns `Ok(None)` when a step-level `let` binding failed: the
 /// failed names are bound `Unresolved` so the step's carried-forward
 /// checks still run (as at pass 8), but host requirements and the
 /// parameter space need the concrete values, so they are skipped. The
-/// failure is already recorded in `check_errors`, so job creation fails.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn instantiate_step(
-    st: &template::StepTemplate,
-    symtab: &SymbolTable,
-    has_expr: bool,
-    template_expr: bool,
-    limits: &EffectiveLimits,
-    ctx: &crate::types::ValidationContext,
+/// failure is already filed, so job creation fails.
+pub(super) fn instantiate_step<'a>(
+    st: &'a template::StepTemplate,
     step_index: usize,
-    budgets: super::EvalBudgets,
-    check_errors: &mut ValidationErrors,
-) -> Result<Option<job::Step>, ModelError> {
-    let mut step_symtab = symtab.clone();
+    sub: &super::Submission<'a>,
+    staged: &mut super::staged::StagedErrors,
+) -> Result<Option<(job::Step, super::env_params::StepState<'a>)>, ModelError> {
+    let (has_expr, ctx, budgets) = (sub.has_expr, sub.ctx, sub.budgets);
+    let mut step_symtab = sub.symtab.clone();
 
     let step_name = st.name.clone();
-    let step_path = [
-        PathElement::Field("steps".to_string()),
-        PathElement::Index(step_index),
-    ];
+    let step_path = path_index(&path_field(&[], "steps"), step_index);
 
     if has_expr {
         step_symtab.set(
@@ -69,6 +59,7 @@ pub(super) fn instantiate_step(
     let mut step_let_failed = false;
     if has_expr {
         if let Some(bindings) = &st.let_bindings {
+            let check_errors = checks(staged);
             let before = check_errors.len();
             crate::template::validate_v2023_09::format_strings::check_carried_forward_let_bindings(
                 bindings,
@@ -107,7 +98,7 @@ pub(super) fn instantiate_step(
         let mut scratch = ValidationErrors::default();
         let (script_path, target): (Vec<PathElement>, &mut ValidationErrors) = match sugar_kind {
             Some(_) => (Vec::new(), &mut scratch),
-            None => (path_field(&step_path, "script"), &mut *check_errors),
+            None => (path_field(&step_path, "script"), checks(staged)),
         };
         // Check symbol table for the step script's carried-forward
         // (session/task-scope) format strings: `step_symtab`'s concrete
@@ -126,7 +117,7 @@ pub(super) fn instantiate_step(
         );
         if let Some(kind) = sugar_kind {
             let sa_path = path_field(&step_path, kind.field_name());
-            check_errors.extend_remapped(scratch, |rel| {
+            checks(staged).extend_remapped(scratch, |rel| {
                 let mut p = sa_path.clone();
                 p.extend(kind.remap_desugared_path(rel));
                 p
@@ -140,6 +131,7 @@ pub(super) fn instantiate_step(
     if let Some(envs) = &st.step_environments {
         for (j, env) in envs.iter().enumerate() {
             let env_path = path_index(&path_field(&step_path, "stepEnvironments"), j);
+            let check_errors = checks(staged);
             let env_symtab =
                 build_env_check_symtab(env, &step_symtab, has_expr, ctx, &env_path, check_errors)?;
             crate::template::validate_v2023_09::format_strings::check_carried_forward_environment(
@@ -147,7 +139,6 @@ pub(super) fn instantiate_step(
                 &env_symtab,
                 &step_symtab,
                 ctx,
-                limits.max_env_var_value_len,
                 &env_path,
                 check_errors,
             );
@@ -164,13 +155,29 @@ pub(super) fn instantiate_step(
     let host_requirements = st
         .host_requirements
         .as_ref()
-        .map(|hr| resolve_host_requirements(hr, &step_symtab, ctx, step_index, budgets))
+        .map(|hr| {
+            super::host_requirements::resolve_host_requirements(
+                hr,
+                &step_symtab,
+                ctx,
+                step_index,
+                budgets,
+            )
+        })
         .transpose()?;
 
     let parameter_space = st
         .parameter_space
         .as_ref()
-        .map(|ps| ranges::resolve_parameter_space(ps, &step_symtab, template_expr, limits, budgets))
+        .map(|ps| {
+            ranges::resolve_parameter_space(
+                ps,
+                &step_symtab,
+                sub.template_expr,
+                &sub.limits,
+                budgets,
+            )
+        })
         .transpose()?;
 
     // Validate the resolved parameter space (e.g. association length mismatches)
@@ -178,41 +185,67 @@ pub(super) fn instantiate_step(
         let _ = crate::job::step_param_space::StepParameterSpaceIterator::new(ps)?;
     }
 
-    let step_environments = st
-        .step_environments
+    // Only Step entries (`dependsOn` and its ENV_PARAMS synonym `step`,
+    // §3.2 item 2) become job dependencies, each written `dependsOn`. An
+    // `environment:` entry (ENV_PARAMS) does not delay scheduling (§3.2
+    // item 3), so it has no place in the Step dependency graph; a list left
+    // empty by the filter becomes `None`, as for a Step with no
+    // dependencies.
+    let dependencies = st
+        .dependencies
         .as_ref()
-        .map(|envs| envs.iter().map(convert_environment).collect());
-
-    let dependencies = st.dependencies.as_ref().map(|deps| {
-        deps.iter()
-            .map(|d| job::StepDependency {
-                depends_on: d.depends_on.clone(),
-            })
-            .collect()
-    });
+        .map(|deps| {
+            deps.iter()
+                .filter_map(|d| d.step())
+                .map(|name| job::StepDependency {
+                    depends_on: name.to_string(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|deps| !deps.is_empty());
 
     let script = script.ok_or_else(|| {
         ModelError::DecodeValidation("Step must have a script or SimpleAction".to_string())
     })?;
-    let filtered_symtab = filter_symtab_for_step(
-        &step_symtab,
-        Some(&script),
-        &step_environments,
-        st.let_bindings.as_deref(),
-    );
-
-    Ok(Some(job::Step {
+    let step = job::Step {
         name: step_name,
         description: st.description.as_ref().map(|d| d.0.clone()),
         script,
-        step_environments,
+        step_environments: st
+            .step_environments
+            .as_ref()
+            .map(|envs| envs.iter().map(convert_environment).collect()),
         parameter_space,
         host_requirements,
         dependencies,
-        resolved_symtab: Some(openjd_expr::SerializedSymbolTable::from_symtab(
-            &filtered_symtab,
-        )),
-    }))
+        // Set by `finish_step`.
+        resolved_symtab: None,
+        // Set once the Environments are decided.
+        environment_parameters: None,
+        environment_statuses: None,
+    };
+    let state = super::env_params::StepState::new(sub, step_index, st, step_symtab);
+    Ok(Some((step, state)))
+}
+
+/// Finish a Step that [`instantiate_step`] built, once its Environments
+/// are decided (`state`): the Step keeps the symbols of its template scope
+/// that its script, `let` bindings and Step Environments reference. The
+/// scope itself is dropped.
+pub(super) fn finish_step(step: &mut job::Step, state: &mut super::env_params::StepState<'_>) {
+    let filtered = filter_symtab_for_step(
+        &std::mem::take(&mut state.symtab),
+        Some(&step.script),
+        &step.step_environments,
+        state.template.let_bindings.as_deref(),
+    );
+    step.resolved_symtab = Some(openjd_expr::SerializedSymbolTable::from_symtab(&filtered));
+}
+
+/// The bucket job creation's template-validation-style checks are filed in,
+/// first and in the order they are made.
+fn checks(staged: &mut super::staged::StagedErrors) -> &mut ValidationErrors {
+    staged.at(super::staged::Stage::Validation, 0, 0)
 }
 
 /// Add `Unresolved` placeholders for the symbols only a session can
@@ -238,7 +271,9 @@ fn add_unresolved_session_symbols(symtab: &mut SymbolTable) -> Result<(), ModelE
             let unresolved_type = match symtab.get_value(&raw_key) {
                 Some(
                     openjd_expr::ExprValue::ListPath(..) | openjd_expr::ExprValue::ListString(..),
-                ) => openjd_expr::ExprType::list(openjd_expr::ExprType::PATH),
+                ) => crate::types::fixed_type(openjd_expr::ExprType::list(
+                    openjd_expr::ExprType::PATH,
+                )),
                 _ => openjd_expr::ExprType::PATH,
             };
             symtab.set(
@@ -268,7 +303,9 @@ fn add_unresolved_session_symbols(symtab: &mut SymbolTable) -> Result<(), ModelE
 /// bindings) plus `Unresolved` placeholders for `Session.*`, PATH
 /// `Param.*`, `Task.Param.*` / `Task.RawParam.*`, and `Task.File.*` —
 /// the same scope the session runtime binds when it resolves these
-/// format strings at run time.
+/// format strings at run time. A step-level binding holding a path is
+/// unresolved too: the session gives it the worker's path format
+/// (`unresolve_template_paths`).
 ///
 /// Script-level `let` bindings are evaluated into the table with
 /// unresolved host context through pass 8's own evaluation helper
@@ -289,33 +326,14 @@ fn build_task_check_symtab(
     errors: &mut ValidationErrors,
 ) -> Result<SymbolTable, ModelError> {
     let mut check_symtab = step_symtab.clone();
+    crate::template::validate_v2023_09::format_strings::unresolve_template_paths(&mut check_symtab);
     add_unresolved_session_symbols(&mut check_symtab)?;
 
     if let Some(ps) = &st.parameter_space {
         for tp in &ps.task_parameter_definitions {
-            let tp_type = match tp {
-                crate::template::TaskParameterDefinition::INT(_) => openjd_expr::ExprType::INT,
-                crate::template::TaskParameterDefinition::CHUNK_INT(_) => {
-                    openjd_expr::ExprType::RANGE_EXPR
-                }
-                crate::template::TaskParameterDefinition::FLOAT(_) => openjd_expr::ExprType::FLOAT,
-                crate::template::TaskParameterDefinition::STRING(_) => {
-                    openjd_expr::ExprType::STRING
-                }
-                crate::template::TaskParameterDefinition::PATH(_) => openjd_expr::ExprType::PATH,
-            };
-            check_symtab.set(
-                &format!("Task.Param.{}", tp.name()),
-                openjd_expr::ExprValue::Unresolved(tp_type.clone()),
-            )?;
-            let raw_type = match tp {
-                crate::template::TaskParameterDefinition::PATH(_) => openjd_expr::ExprType::STRING,
-                _ => tp_type,
-            };
-            check_symtab.set(
-                &format!("Task.RawParam.{}", tp.name()),
-                openjd_expr::ExprValue::Unresolved(raw_type),
-            )?;
+            for (key, t) in tp.task_symbols() {
+                check_symtab.set(&key, openjd_expr::ExprValue::Unresolved(t))?;
+            }
         }
     }
 
@@ -349,7 +367,9 @@ fn build_task_check_symtab(
 /// environments): the base symtab (concrete `Param.*` / `RawParam.*` /
 /// `Job.Name`, plus `Step.Name` and step-level `let` bindings when
 /// `base` is a step's table) with `Unresolved` placeholders for
-/// `Session.*`, PATH `Param.*`, and this environment's `Env.File.*`,
+/// `Session.*`, PATH `Param.*`, this environment's `Env.File.*` and its
+/// `Env.Param.*` / `Env.RawParam.*` (ENV_PARAMS), and step-level bindings
+/// holding a path (see [`build_task_check_symtab`]),
 /// and the environment's script-level `let` bindings evaluated in —
 /// mirroring what the session runtime binds when it resolves the
 /// environment at run time.
@@ -370,7 +390,19 @@ pub(super) fn build_env_check_symtab(
     errors: &mut ValidationErrors,
 ) -> Result<SymbolTable, ModelError> {
     let mut symtab = base.clone();
+    crate::template::validate_v2023_09::format_strings::unresolve_template_paths(&mut symtab);
     add_unresolved_session_symbols(&mut symtab)?;
+    // `Env.Param.*` / `Env.RawParam.*` (ENV_PARAMS) are bound only when a
+    // Session enters the Environment, so they stay unresolved here.
+    {
+        use crate::template::validate_v2023_09::format_strings as tvfs;
+        tvfs::add_params(
+            &mut symtab,
+            "Env.",
+            tvfs::env_param_names_and_types(env),
+            true,
+        );
+    }
     if let Some(script) = &env.script {
         if let Some(files) = &script.embedded_files {
             for f in files {
@@ -488,352 +520,6 @@ pub fn convert_environment_with_symtab(
     }
 }
 
-fn resolve_host_requirements(
-    hr: &template::HostRequirements,
-    symtab: &SymbolTable,
-    ctx: &crate::types::ValidationContext,
-    step_index: usize,
-    budgets: super::EvalBudgets,
-) -> Result<job::HostRequirements, ModelError> {
-    let amounts = hr
-        .amounts
-        .as_ref()
-        .map(|amts| {
-            let standard = crate::capabilities::standard_amount_capability_names(
-                ctx.profile.revision(),
-                ctx.profile.extensions(),
-            )?;
-            let names = amts
-                .iter()
-                .enumerate()
-                .map(|(amount_index, a)| {
-                    resolve_capability_name(
-                        &a.name,
-                        CapabilityKind::Amount,
-                        standard,
-                        symtab,
-                        budgets,
-                        step_index,
-                        amount_index,
-                    )
-                })
-                .collect::<Result<Vec<_>, ModelError>>()?;
-            check_resolved_names_unique(&names, CapabilityKind::Amount, step_index)?;
-            amts.iter()
-                .zip(names)
-                .enumerate()
-                .map(|(amount_index, (a, name))| {
-                    let min = a
-                        .min
-                        .as_ref()
-                        .map(|fs| {
-                            ranges::resolve_to_f64(
-                                fs,
-                                symtab,
-                                "hostRequirements amount min",
-                                budgets,
-                            )
-                        })
-                        .transpose()?
-                        .flatten();
-                    let max = a
-                        .max
-                        .as_ref()
-                        .map(|fs| {
-                            ranges::resolve_to_f64(
-                                fs,
-                                symtab,
-                                "hostRequirements amount max",
-                                budgets,
-                            )
-                        })
-                        .transpose()?
-                        .flatten();
-                    check_resolved_amount_bounds(min, max, step_index, amount_index)?;
-                    Ok(job::AmountRequirement { name, min, max })
-                })
-                .collect::<Result<Vec<_>, ModelError>>()
-        })
-        .transpose()?;
-
-    let attributes = hr
-        .attributes
-        .as_ref()
-        .map(|attrs| {
-            let standard = crate::capabilities::standard_attribute_capabilities(
-                ctx.profile.revision(),
-                ctx.profile.extensions(),
-            )?;
-            let standard_names: Vec<&str> = standard.iter().map(|(name, _)| *name).collect();
-            let names = attrs
-                .iter()
-                .enumerate()
-                .map(|(attr_index, a)| {
-                    resolve_capability_name(
-                        &a.name,
-                        CapabilityKind::Attribute,
-                        &standard_names,
-                        symtab,
-                        budgets,
-                        step_index,
-                        attr_index,
-                    )
-                })
-                .collect::<Result<Vec<_>, ModelError>>()?;
-            check_resolved_names_unique(&names, CapabilityKind::Attribute, step_index)?;
-            attrs
-                .iter()
-                .zip(names)
-                .enumerate()
-                .map(|(attr_index, (a, name))| {
-                    // §3.3.2 allows at most 50 values. Resolution stops as
-                    // soon as a list would go past that, so a template cannot
-                    // make job creation build a long list just to reject it.
-                    let resolve = |field: &str,
-                                   vals: &Option<Vec<openjd_expr::FormatString>>|
-                     -> Result<Option<Vec<String>>, ModelError> {
-                        let Some(vals) = vals else { return Ok(None) };
-                        ranges::resolve_string_list(vals, symtab, budgets, MAX_ATTRIBUTE_VALUES)?
-                            .map(Some)
-                            .ok_or_else(|| {
-                                ModelError::DecodeValidation(format!(
-                                    "steps[{step_index}] -> hostRequirements -> attributes[{attr_index}] -> {field}: exceeds {MAX_ATTRIBUTE_VALUES} elements after resolution"
-                                ))
-                            })
-                    };
-                    let any_of = resolve("anyOf", &a.any_of)?;
-                    let all_of = resolve("allOf", &a.all_of)?;
-                    let attr_lower = name.to_lowercase();
-                    let is_single_valued = attr_lower == "attr.worker.os.family"
-                        || attr_lower == "attr.worker.cpu.arch";
-                    for (field, values) in [("anyOf", &any_of), ("allOf", &all_of)] {
-                        if let Some(values) = values {
-                            // Decode checks these counts on the template's
-                            // element list, but a whole-field expression
-                            // flattens a list inline (Expression Language
-                            // §1.3.2), so the resolved count is unrelated
-                            // to the count decode saw. Re-apply the rules
-                            // on the resolved list (the 50-value maximum
-                            // is applied while resolving, above).
-                            if values.is_empty() {
-                                return Err(ModelError::DecodeValidation(format!(
-                                    "steps[{step_index}] -> hostRequirements -> attributes[{attr_index}] -> {field}: has no elements after resolution"
-                                )));
-                            }
-                            if is_single_valued && field == "allOf" && values.len() > 1 {
-                                return Err(ModelError::DecodeValidation(format!(
-                                    "steps[{step_index}] -> hostRequirements -> attributes[{attr_index}] -> {field}: single-valued attribute cannot have more than 1 element after resolution"
-                                )));
-                            }
-                            check_resolved_attribute_values(
-                                &name, field, values, standard, step_index, attr_index,
-                            )?;
-                        }
-                    }
-                    Ok(job::AttributeRequirement {
-                        name,
-                        any_of,
-                        all_of,
-                    })
-                })
-                .collect::<Result<Vec<_>, ModelError>>()
-        })
-        .transpose()?;
-
-    Ok(job::HostRequirements {
-        amounts,
-        attributes,
-    })
-}
-
-/// Resolve a `hostRequirements` capability name and check the §3.3.1.1 /
-/// §3.3.2.1 constraints on the resolved value.
-///
-/// `name` is `@fmtstring`, and template validation can only check a name
-/// whose value it knows: a literal, or one that is fully static. Job
-/// creation resolves every name, so the checks run here on the resolved
-/// value, through the same [`check_capability_name`] template validation
-/// uses, so a violation reads the same way whichever stage caught it.
-fn resolve_capability_name(
-    name: &openjd_expr::FormatString,
-    kind: CapabilityKind,
-    standard: &[&str],
-    symtab: &SymbolTable,
-    budgets: super::EvalBudgets,
-    step_index: usize,
-    index: usize,
-) -> Result<String, ModelError> {
-    // Required string field: a single whole-field expression resolves with
-    // target type `string` (Expression Language §1.3.2).
-    let resolved = name
-        .resolve_with(
-            symtab,
-            &budgets
-                .fs_options()
-                .with_target_type(&openjd_expr::ExprType::STRING),
-        )
-        .map(|v| match v {
-            openjd_expr::ExprValue::String(s) => s,
-            other => other.to_display_string(),
-        })
-        .map_err(|e| ModelError::FormatStringError {
-            message: format!("hostRequirements {} name: {e}", kind.noun()),
-            input: Some(name.raw().to_string()),
-            start: None,
-            end: None,
-        })?;
-    let path = vec![
-        PathElement::Field("steps".to_string()),
-        PathElement::Index(step_index),
-        PathElement::Field("hostRequirements".to_string()),
-        PathElement::Field(kind.field().to_string()),
-        PathElement::Index(index),
-    ];
-    let mut errors = ValidationErrors::default();
-    check_capability_name(&resolved, kind, standard, &path, &mut errors);
-    errors.into_result("JobTemplate")?;
-    Ok(resolved)
-}
-
-/// Check the §3.3 constraint that no two amounts, and no two attributes,
-/// have the same name after the name format strings have been resolved.
-///
-/// Decode compares literal names only, since a name containing expressions
-/// is unknown there. Two different templates names can resolve to the same
-/// capability, so the resolved names are compared here, case-insensitively
-/// as §3.3.1.1 / §3.3.2.1 require.
-fn check_resolved_names_unique(
-    names: &[String],
-    kind: CapabilityKind,
-    step_index: usize,
-) -> Result<(), ModelError> {
-    let mut seen = std::collections::HashSet::new();
-    let mut errors = ValidationErrors::default();
-    for (index, name) in names.iter().enumerate() {
-        if !seen.insert(name.to_lowercase()) {
-            errors.add(
-                &[
-                    PathElement::Field("steps".to_string()),
-                    PathElement::Index(step_index),
-                    PathElement::Field("hostRequirements".to_string()),
-                    PathElement::Field(kind.field().to_string()),
-                    PathElement::Index(index),
-                ],
-                format!("duplicate {} name '{name}'.", kind.noun()),
-            );
-        }
-    }
-    errors.into_result("JobTemplate")
-}
-
-/// Re-check the `amounts[].min` / `amounts[].max` bounds (§3.3.1) on resolved
-/// values.
-///
-/// Under FEATURE_BUNDLE_1 both fields may be format strings, so the bounds
-/// cannot be applied at decode — `validate_v2023_09::structure`'s
-/// `parse_literal_amount` returns `None` for a non-literal for exactly that
-/// reason, which skips all three checks. Job creation resolves the values, so
-/// the deferred checks resume here.
-///
-/// `min` is `<nonnegativefloat>` and `max` is `<positivefloat>`, so `0` is
-/// legal for one and not the other. Paths and wording match the decode-time
-/// checks, so a violation reads the same way whichever path caught it.
-fn check_resolved_amount_bounds(
-    min: Option<f64>,
-    max: Option<f64>,
-    step_index: usize,
-    amount_index: usize,
-) -> Result<(), ModelError> {
-    let amount_path = vec![
-        PathElement::Field("steps".to_string()),
-        PathElement::Index(step_index),
-        PathElement::Field("hostRequirements".to_string()),
-        PathElement::Field("amounts".to_string()),
-        PathElement::Index(amount_index),
-    ];
-    let mut errors = ValidationErrors::default();
-    // Decode enforces "at least one of min or max" on field *presence*,
-    // but a whole-field expression resolving to null under the `float?`
-    // target means "bound unset" — so a present field can still resolve
-    // away. Re-apply the rule on the resolved values; without it the job
-    // would carry a boundless amount requirement that matches every
-    // worker. The "after resolution" suffix distinguishes this from the
-    // decode-time message: the author *did* provide the field.
-    if min.is_none() && max.is_none() {
-        errors.add(
-            &amount_path,
-            "must have at least one of min or max after resolution.",
-        );
-    }
-    if let Some(min) = min {
-        if min < 0.0 {
-            errors.add(&path_field(&amount_path, "min"), "must be non-negative.");
-        }
-    }
-    if let Some(max) = max {
-        if max <= 0.0 {
-            errors.add(&path_field(&amount_path, "max"), "must be positive.");
-        }
-    }
-    if let (Some(min), Some(max)) = (min, max) {
-        if min > max {
-            errors.add(&amount_path, format!("min ({min}) > max ({max})."));
-        }
-    }
-    errors.into_result("JobTemplate")
-}
-
-/// Re-check `<AttributeCapabilityValue>` constraints (§3.3.2.2) on resolved
-/// `attributes[].anyOf` / `attributes[].allOf` values.
-///
-/// Both fields are `@fmtstring` in base 2023-09, so a value written as a
-/// format string is unknown at decode and its constraints cannot be applied
-/// there — `validate_v2023_09::structure` gates the decode-time check on
-/// `FormatString::is_literal` for exactly that reason. Job creation resolves
-/// the value, so the deferred check resumes here.
-///
-/// Errors are reported at the path and with the wording the decode-time check
-/// uses for the same violation, so a violation reads the same way whichever
-/// path caught it. Two differences are deliberate: the path always carries the
-/// failing element's index, which decode omits for standard capabilities, and
-/// the length message names the resolved value.
-///
-/// Only the first failing `anyOf`/`allOf` group on the first failing attribute
-/// is reported, because the caller collects through `?`. Decode accumulates
-/// every violation instead. Closing that gap means threading one
-/// `ValidationErrors` through the whole of `resolve_host_requirements`.
-fn check_resolved_attribute_values(
-    capability_name: &str,
-    field: &str,
-    values: &[String],
-    standard: &[(&str, &[&str])],
-    step_index: usize,
-    attr_index: usize,
-) -> Result<(), ModelError> {
-    let mut errors = ValidationErrors::default();
-    for (value_index, value) in values.iter().enumerate() {
-        if let Err(message) = crate::capabilities::validate_attribute_capability_value(
-            capability_name,
-            value,
-            standard,
-        ) {
-            errors.add(
-                &[
-                    PathElement::Field("steps".to_string()),
-                    PathElement::Index(step_index),
-                    PathElement::Field("hostRequirements".to_string()),
-                    PathElement::Field("attributes".to_string()),
-                    PathElement::Index(attr_index),
-                    PathElement::Field(field.to_string()),
-                    PathElement::Index(value_index),
-                ],
-                message,
-            );
-        }
-    }
-    errors.into_result("JobTemplate")
-}
-
 /// Evaluate let bindings and return a new symbol table with bound values.
 ///
 /// `memory_limit` / `operation_limit` bound each binding's expression
@@ -903,7 +589,7 @@ pub fn evaluate_let_bindings(
 // Step and Environment have different sets of these format strings:
 //   Step  — step-level let bindings, script (actions, embedded files,
 //           script-level let bindings), and step-scoped environments
-//           (variables, actions, embedded files).
+//           (the same fields as Env below).
 //   Env   — variables, script (actions, embedded files, script-level
 //           let bindings).
 //
@@ -966,21 +652,7 @@ fn filter_symtab_for_step(
 
     if let Some(envs) = step_environments {
         for env in envs {
-            if let Some(vars) = &env.variables {
-                for fs in vars.values() {
-                    fs.copy_used_symtab_values(full, &mut filtered);
-                }
-            }
-            if let Some(es) = &env.script {
-                collect_env_action_refs(&es.actions, full, &mut filtered);
-                if let Some(files) = &es.embedded_files {
-                    for f in files {
-                        if let Some(d) = &f.data {
-                            d.copy_used_symtab_values(full, &mut filtered);
-                        }
-                    }
-                }
-            }
+            copy_env_refs(env, full, &mut filtered);
         }
     }
 
@@ -1059,14 +731,7 @@ fn collect_all_accessed_symbols(
     }
 
     if let Some(bindings) = step_let_bindings {
-        for binding in bindings {
-            if let Some(eq_pos) = binding.find('=') {
-                let expr = binding[eq_pos + 1..].trim();
-                if let Ok(parsed) = openjd_expr::eval::ParsedExpression::new(expr) {
-                    symbols.extend(parsed.accessed_symbols().iter().cloned());
-                }
-            }
-        }
+        symbols.extend(let_binding_accessed_symbols(bindings));
     }
 
     if let Some(s) = script {
@@ -1079,56 +744,43 @@ fn collect_all_accessed_symbols(
             }
         }
         if let Some(bindings) = &s.let_bindings {
-            for binding in bindings {
-                if let Some(eq_pos) = binding.find('=') {
-                    let expr = binding[eq_pos + 1..].trim();
-                    if let Ok(parsed) = openjd_expr::eval::ParsedExpression::new(expr) {
-                        symbols.extend(parsed.accessed_symbols().iter().cloned());
-                    }
-                }
-            }
+            symbols.extend(let_binding_accessed_symbols(bindings));
         }
     }
 
     if let Some(envs) = step_environments {
         for env in envs {
-            if let Some(vars) = &env.variables {
-                for fs in vars.values() {
-                    collect_from_fs(fs, &mut symbols);
-                }
-            }
-            if let Some(es) = &env.script {
-                for action in es.actions.iter_actions() {
-                    collect_from_action(action, &mut symbols);
-                }
-                if let Some(files) = &es.embedded_files {
-                    for f in files {
-                        if let Some(d) = &f.data {
-                            collect_from_fs(d, &mut symbols);
-                        }
-                    }
-                }
-            }
+            symbols.extend(collect_env_accessed_symbols(env));
         }
     }
 
     symbols
 }
 
-fn collect_let_binding_refs(bindings: &[String], full: &SymbolTable, filtered: &mut SymbolTable) {
+/// The symbols the right-hand sides of `name = expr` let bindings access.
+///
+/// Bindings have already been validated by this point. They are parsed here
+/// only to discover referenced symbols for the filtered symtab, so a parse
+/// failure is unreachable but harmless: its symbols just don't appear.
+/// A reference to an earlier binding in the same `let` is returned like any
+/// other name. The caller looks each name up in the job-creation symtab, and
+/// a name that isn't there is skipped.
+fn let_binding_accessed_symbols(bindings: &[String]) -> std::collections::HashSet<String> {
+    let mut symbols = std::collections::HashSet::new();
     for binding in bindings {
         if let Some(eq_pos) = binding.find('=') {
             let expr = binding[eq_pos + 1..].trim();
-            // Bindings have already been validated and evaluated by this point.
-            // Parse here only to discover referenced symbols for the filtered symtab.
-            // A parse failure is unreachable but harmless — the symbol just won't
-            // appear in the filtered output.
             if let Ok(parsed) = openjd_expr::eval::ParsedExpression::new(expr) {
-                for symbol in parsed.accessed_symbols() {
-                    copy_symbol_value(symbol, full, filtered);
-                }
+                symbols.extend(parsed.accessed_symbols().iter().cloned());
             }
         }
+    }
+    symbols
+}
+
+fn collect_let_binding_refs(bindings: &[String], full: &SymbolTable, filtered: &mut SymbolTable) {
+    for symbol in let_binding_accessed_symbols(bindings) {
+        copy_symbol_value(&symbol, full, filtered);
     }
 }
 
@@ -1170,33 +822,49 @@ fn collect_env_action_refs(
     }
 }
 
-fn filter_symtab_for_environment(env: &job::Environment, full: &SymbolTable) -> SymbolTable {
-    let mut filtered = SymbolTable::new();
+/// Copy into `filtered` the symbols of `full` that an environment's
+/// worker-resolved format strings and script `let` bindings reference.
+/// Shared by job environments ([`filter_symtab_for_environment`]) and step
+/// environments ([`filter_symtab_for_step`]); its `RawParam.*` counterpart
+/// is [`collect_env_accessed_symbols`].
+fn copy_env_refs(env: &job::Environment, full: &SymbolTable, filtered: &mut SymbolTable) {
     if let Some(vars) = &env.variables {
         for fs in vars.values() {
-            fs.copy_used_symtab_values(full, &mut filtered);
+            fs.copy_used_symtab_values(full, filtered);
         }
     }
     if let Some(es) = &env.script {
-        collect_env_action_refs(&es.actions, full, &mut filtered);
+        collect_env_action_refs(&es.actions, full, filtered);
         if let Some(files) = &es.embedded_files {
             for f in files {
                 if let Some(d) = &f.data {
-                    d.copy_used_symtab_values(full, &mut filtered);
+                    d.copy_used_symtab_values(full, filtered);
                 }
             }
         }
         if let Some(bindings) = &es.let_bindings {
-            collect_let_binding_refs(bindings, full, &mut filtered);
+            collect_let_binding_refs(bindings, full, filtered);
         }
     }
+}
+
+fn filter_symtab_for_environment(env: &job::Environment, full: &SymbolTable) -> SymbolTable {
+    let mut filtered = SymbolTable::new();
+    copy_env_refs(env, full, &mut filtered);
     let symbols = collect_env_accessed_symbols(env);
     include_raw_param_fallbacks(&symbols, full, &mut filtered);
     filtered
 }
 
+/// Whether a format string or `let` binding of `env` that job creation
+/// carries forward reads the symbol `name`.
+pub(super) fn reads_symbol(env: &template::Environment, name: &str) -> bool {
+    collect_env_accessed_symbols(&convert_environment(env)).contains(name)
+}
+
 /// Collect all symbol names accessed by an environment's worker-resolved
-/// format strings (host-context fields plus template-scope timeouts).
+/// format strings (host-context fields plus template-scope timeouts) and
+/// script `let` bindings. Covers the same fields as [`copy_env_refs`].
 fn collect_env_accessed_symbols(env: &job::Environment) -> std::collections::HashSet<String> {
     let mut symbols = std::collections::HashSet::new();
     if let Some(vars) = &env.variables {
@@ -1244,15 +912,55 @@ fn collect_env_accessed_symbols(env: &job::Environment) -> std::collections::Has
             }
         }
         if let Some(bindings) = &es.let_bindings {
-            for binding in bindings {
-                if let Some(eq_pos) = binding.find('=') {
-                    let expr = binding[eq_pos + 1..].trim();
-                    if let Ok(parsed) = openjd_expr::eval::ParsedExpression::new(expr) {
-                        symbols.extend(parsed.accessed_symbols().iter().cloned());
-                    }
-                }
-            }
+            symbols.extend(let_binding_accessed_symbols(bindings));
         }
     }
     symbols
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Job creation's check scope for a step script types each task
+    /// parameter's `Task.Param.*` and `Task.RawParam.*` by
+    /// `TaskParameterType::expr_type` and `raw_expr_type`, as template validation's task scope does (see
+    /// `format_strings::scope`' test).
+    #[test]
+    fn task_check_scope_types_task_parameters_by_their_type() {
+        let jt = crate::template::test_support::template_with_every_task_parameter_type();
+        let st = &jt.steps[0];
+        let script = st.resolve_syntax_sugar().unwrap();
+        let mut errors = ValidationErrors::default();
+        let symtab = build_task_check_symtab(
+            st,
+            &script,
+            &SymbolTable::new(),
+            true,
+            &jt.default_validation_context(),
+            &[],
+            &mut errors,
+        )
+        .unwrap();
+        assert!(errors.is_empty());
+        let defs = &st
+            .parameter_space
+            .as_ref()
+            .unwrap()
+            .task_parameter_definitions;
+        assert_eq!(defs.len(), 5);
+        for tp in defs {
+            let t = tp.task_param_type();
+            for (key, want) in [
+                (format!("Task.Param.{}", tp.name()), t.expr_type()),
+                (format!("Task.RawParam.{}", tp.name()), t.raw_expr_type()),
+            ] {
+                assert_eq!(
+                    symtab.get_value(&key),
+                    Some(&openjd_expr::ExprValue::Unresolved(want)),
+                    "{key}"
+                );
+            }
+        }
+    }
 }

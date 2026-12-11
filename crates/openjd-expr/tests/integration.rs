@@ -27,12 +27,16 @@ mod test_evaluation;
 mod test_expr_value;
 #[path = "integration/test_expression_depth.rs"]
 mod test_expression_depth;
+#[path = "integration/test_float_repr_cpython.rs"]
+mod test_float_repr_cpython;
 #[path = "integration/test_format_strings.rs"]
 mod test_format_strings;
 #[path = "integration/test_function_context.rs"]
 mod test_function_context;
 #[path = "integration/test_function_library.rs"]
 mod test_function_library;
+#[path = "integration/test_host_context_paths.rs"]
+mod test_host_context_paths;
 #[path = "integration/test_int64_bounds.rs"]
 mod test_int64_bounds;
 #[path = "integration/test_list_json_display.rs"]
@@ -53,6 +57,8 @@ mod test_misc_getitem;
 mod test_operation_limit;
 #[path = "integration/test_parse_expression.rs"]
 mod test_parse_expression;
+#[path = "integration/test_parser_work_bound.rs"]
+mod test_parser_work_bound;
 #[path = "integration/test_path_format_mismatch.rs"]
 mod test_path_format_mismatch;
 #[path = "integration/test_path_mapping.rs"]
@@ -71,10 +77,16 @@ mod test_range_expr_canonical;
 mod test_regex_validation;
 #[path = "integration/test_repr_pwsh_roundtrip.rs"]
 mod test_repr_pwsh_roundtrip;
+#[path = "integration/test_repr_sh_shell_words.rs"]
+mod test_repr_sh_shell_words;
 #[path = "integration/test_rfc_examples.rs"]
 mod test_rfc_examples;
+#[path = "integration/test_round_cpython.rs"]
+mod test_round_cpython;
 #[path = "integration/test_slicing.rs"]
 mod test_slicing;
+#[path = "integration/test_string_escapes.rs"]
+mod test_string_escapes;
 #[path = "integration/test_string_operation_counting.rs"]
 mod test_string_operation_counting;
 #[path = "integration/test_strings.rs"]
@@ -85,6 +97,8 @@ mod test_symbol_table;
 mod test_target_type_propagation;
 #[path = "integration/test_target_type_union.rs"]
 mod test_target_type_union;
+#[path = "integration/test_type_depth.rs"]
+mod test_type_depth;
 #[path = "integration/test_types.rs"]
 mod test_types;
 #[path = "integration/test_types_evaluate.rs"]

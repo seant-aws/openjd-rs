@@ -31,10 +31,10 @@ pub(super) fn resolve_to_f64(
     context: &str,
     budgets: super::EvalBudgets,
 ) -> Result<Option<f64>, ModelError> {
-    let target = openjd_expr::ExprType::union(vec![
+    let target = crate::types::fixed_type(openjd_expr::ExprType::union(vec![
         openjd_expr::ExprType::FLOAT,
         openjd_expr::ExprType::NULLTYPE,
-    ]);
+    ]));
     let resolved = fs
         .resolve_with(symtab, &budgets.fs_options().with_target_type(&target))
         .map_err(|e| ModelError::FormatStringError {
@@ -42,6 +42,7 @@ pub(super) fn resolve_to_f64(
             input: Some(fs.raw().to_string()),
             start: None,
             end: None,
+            source: Some(e),
         })?;
     let value = match resolved {
         openjd_expr::ExprValue::Null => return Ok(None),
@@ -185,6 +186,7 @@ pub(super) fn resolve_string_list(
                     input: Some(fs.raw().to_string()),
                     start: None,
                     end: None,
+                    source: Some(e),
                 })
             }
             Err(ListItemError::TooMany { .. }) => return Ok(None),
@@ -242,10 +244,7 @@ fn resolve_task_parameter(
                 limits,
                 budgets,
             )?;
-            Ok(job::TaskParameter::Int {
-                range,
-                chunks: None,
-            })
+            Ok(job::TaskParameter::Int { range })
         }
         template::TaskParameterDefinition::FLOAT(p) => {
             let range = resolve_float_range(
@@ -331,7 +330,8 @@ fn resolve_task_parameter(
                 }
             };
             let default_task_count = match &p.chunks.default_task_count {
-                template::IntOrFormatString::Int(n) => (*n).max(1) as usize,
+                // Non-negative after `max`, so `as u64` is exact.
+                template::IntOrFormatString::Int(n) => (*n).max(1) as u64,
                 template::IntOrFormatString::FormatString(fs) => {
                     let count = resolve_chunk_int(fs, "defaultTaskCount")?;
                     // §3.4.1.5 sets a minimum of 1. The bound cannot be applied
@@ -344,7 +344,8 @@ fn resolve_task_parameter(
                             "chunks.defaultTaskCount: resolved to {count}, but must be >= 1"
                         ))));
                     }
-                    count as usize
+                    // `count >= 1`, so `as u64` is exact.
+                    count as u64
                 }
             };
             let target_runtime_seconds = p
@@ -352,14 +353,15 @@ fn resolve_task_parameter(
                 .target_runtime_seconds
                 .as_ref()
                 .map(|v| match v {
-                    template::IntOrFormatString::Int(n) => Ok(Some((*n).max(0) as usize)),
+                    template::IntOrFormatString::Int(n) => Ok(Some((*n).max(0) as u64)),
                     template::IntOrFormatString::FormatString(fs) => {
                         // Optional field: target type `int?` — a
                         // whole-field null means "field omitted".
-                        let target = openjd_expr::ExprType::union(vec![
-                            openjd_expr::ExprType::INT,
-                            openjd_expr::ExprType::NULLTYPE,
-                        ]);
+                        let target =
+                            crate::types::fixed_type(openjd_expr::ExprType::union(vec![
+                                openjd_expr::ExprType::INT,
+                                openjd_expr::ExprType::NULLTYPE,
+                            ]));
                         let value = fs
                             .resolve_with(
                                 symtab,
@@ -390,7 +392,8 @@ fn resolve_task_parameter(
                                 "chunks.targetRuntimeSeconds: resolved to {seconds}, but must be >= 0"
                             ))));
                         }
-                        Ok(Some(seconds as usize))
+                        // `seconds >= 0`, so `as u64` is exact.
+                        Ok(Some(seconds as u64))
                     }
                 })
                 .transpose()?
@@ -597,7 +600,8 @@ pub(crate) fn strip_redundant_leading_zeros(text: &str) -> Cow<'_, str> {
 }
 
 /// One value a FLOAT range list's format string element contributed, or why
-/// it is not a valid one.
+/// it is not a valid one. A float member of a whole-field range expression's
+/// list goes through the same rule, so the two forms keep the same spellings.
 ///
 /// A float that carries a spelling different from what `format_float` gives,
 /// alone or as a member of a list, and an integer render as written: the
@@ -633,10 +637,10 @@ fn float_range_value(value: ExprValue, limits: &EffectiveLimits) -> Result<Float
     // and this text is what lands on a command line.
     //
     // Over the cap this downgrades to value-only where the STRING
-    // and PATH paths error. Deliberate: before this change a long
-    // <floatstring> was parsed to an f64 and its text discarded,
-    // so erroring would reject templates that were valid, whereas
-    // a STRING element over the cap was always an error.
+    // and PATH paths error. Deliberate: a long <floatstring> is
+    // still a valid value without its text, so erroring would
+    // reject valid templates, whereas a STRING element has no
+    // value apart from its text, so over the cap it errors.
     if text.chars().count() > limits.max_task_param_string_len {
         return Float64::new(value).map_err(|e| e.to_string());
     }
@@ -699,14 +703,29 @@ fn resolve_float_range(
             // if evaluation fails.
             match expr.resolve_with(symtab, &budgets.fs_options()) {
                 Ok(val) if val.is_list() => {
+                    let member_error = |k: usize, detail: String| {
+                        ModelError::Expression(ExpressionError::new(format!(
+                            "Task parameter '{param_name}' range expression element {k}: {detail}"
+                        )))
+                    };
                     let elements = val.list_elements().unwrap();
                     elements
-                        .iter()
-                        .map(|e| match e {
-                            // No text: an expression element came from a literal
-                            // or an int, so `{{ [2.50] }}` is 2.5 (§7.5).
-                            ExprValue::Float(f) => float64(f.value(), param_name),
-                            ExprValue::Int(i) => float64(*i as f64, param_name),
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, e)| match e {
+                            // A float copied unchanged keeps its spelling
+                            // (Expression Language §1.3.4), by the same rule as
+                            // a range list element, so `{{ Param.LF }}` and
+                            // `["{{ Param.LF }}"]` give the same tasks. A
+                            // template cannot give a float a spelling that is
+                            // not a number, but an API caller's value can, and
+                            // is rejected as in the list form. `k` indexes the
+                            // evaluated list, as there is no list as written.
+                            ExprValue::Float(_) => float_range_value(e, limits)
+                                .map_err(|detail| member_error(k, detail)),
+                            // A member of a `list[int]`, converted to float
+                            // (§1.3.12), so it has no spelling.
+                            ExprValue::Int(i) => float64(i as f64, param_name),
                             other => Err(ModelError::Expression(ExpressionError::new(format!(
                                 "Expected float in range, got {}",
                                 other.type_name()

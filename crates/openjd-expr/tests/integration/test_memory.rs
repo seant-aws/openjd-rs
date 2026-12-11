@@ -681,7 +681,7 @@ fn repr_json_preflights_nested_string_output_memory() {
     .unwrap();
     let value = ExprValue::make_list(
         vec![inner.clone(), inner],
-        openjd_expr::ExprType::list(openjd_expr::ExprType::STRING),
+        openjd_expr::ExprType::list(openjd_expr::ExprType::STRING).unwrap(),
     )
     .unwrap();
     let mut st = SymbolTable::new();
@@ -1100,7 +1100,7 @@ fn assert_absorbed_spend(expr: &str) {
     .unwrap();
     st.set(
         "Session.List",
-        ExprValue::unresolved(openjd_expr::ExprType::list(openjd_expr::ExprType::INT)),
+        ExprValue::unresolved(openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap()),
     )
     .unwrap();
     let result = ParsedExpression::new(expr)
@@ -1162,7 +1162,7 @@ fn assert_no_stale_footprint(expr: &str) {
     .unwrap();
     st.set(
         "Session.List",
-        ExprValue::unresolved(openjd_expr::ExprType::list(openjd_expr::ExprType::INT)),
+        ExprValue::unresolved(openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap()),
     )
     .unwrap();
     let result = ParsedExpression::new(expr)
@@ -1222,7 +1222,7 @@ fn comprehension_push_precheck_charges_each_element_once() {
         .expect("five 100 KB elements must fit under a 560 KB limit");
     assert_eq!(
         r.value.expr_type(),
-        openjd_expr::ExprType::list(openjd_expr::ExprType::STRING)
+        openjd_expr::ExprType::list(openjd_expr::ExprType::STRING).unwrap()
     );
 }
 
@@ -1528,11 +1528,11 @@ fn chained_comparison_carries_middle_operand_once() {
 /// coerced value, so the memory limit applies to what the expression
 /// actually produces. A `range_expr` is a few dozen bytes; coerced to
 /// `list[int]` it becomes 100,000 ints (800 KB), which exceeds a 100 KB
-/// limit. Previously only the small `range_expr` was ever tracked.
+/// limit, so the coerced list, not only the small `range_expr`, is charged.
 #[test]
 fn root_target_coercion_is_charged_at_coerced_size() {
     let st = SymbolTable::new();
-    let target = openjd_expr::ExprType::list(openjd_expr::ExprType::INT);
+    let target = openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap();
     let e = ParsedExpression::new("range_expr('1-100000')")
         .and_then(|p| {
             p.with_memory_limit(100_000)
@@ -1561,12 +1561,12 @@ fn root_target_coercion_is_charged_at_coerced_size() {
 /// `string`, so `join` receives argument targets and `range(2000)` (16 KB
 /// as `list[int]`) is coerced to `list[string]` (about 55 KB). A 1 MB
 /// string is live at the same time; a further 500 KB then totals 1.51 MB
-/// and fails a 1.5 MB limit. With the old under-count, 39 KB of the 1 MB
-/// string went uncounted and the expression fit.
+/// and fails a 1.5 MB limit. With that under-count, 39 KB of the 1 MB
+/// string would go uncounted and the expression would fit.
 #[test]
 fn call_argument_coercion_releases_what_was_charged() {
     let st = SymbolTable::new();
-    let target = openjd_expr::ExprType::list(openjd_expr::ExprType::STRING);
+    let target = openjd_expr::ExprType::list(openjd_expr::ExprType::STRING).unwrap();
     let e = ParsedExpression::new("['A' * 1000000, join(range(2000), ','), 'B' * 500000]")
         .and_then(|p| {
             p.with_memory_limit(1_500_000)
@@ -1827,10 +1827,10 @@ fn slice_placeholders_are_charged_before_dispatch_releases_them() {
 /// input and the projected result count together. A 1 MB string sliced
 /// whole under a 1.5 MB limit fails at the slice, with the input, the
 /// three placeholders, and the projected result in the figure.
-/// Previously the slice built an untracked `Vec<char>` (4 MB) and index
-/// vector (8 MB), then a result whose capacity had grown to 1048576, and
-/// the expression passed because the input was released before the
-/// result was tracked.
+/// This guards against a slice that builds an untracked `Vec<char>` (4 MB)
+/// and index vector (8 MB), then a result whose capacity has grown to
+/// 1048576, and passes because the input is released before the result is
+/// tracked.
 #[test]
 fn string_slice_budgets_result_before_allocating() {
     let st = SymbolTable::new();
@@ -1863,8 +1863,8 @@ fn string_slice_budgets_result_before_allocating() {
 /// still tracked (it is released by dispatch afterwards), a whole-list
 /// slice of 50,000 ints under a limit that fits the input but not two
 /// copies fails at the slice, and the figure is the input plus the
-/// reservation. Previously the result grew by doubling with no check
-/// until it was complete, and an index vector was allocated alongside.
+/// reservation. This guards against a result that grows by doubling with
+/// no check until it is complete, with an index vector allocated alongside.
 #[test]
 fn list_slice_reserves_result_before_building() {
     let mut st = SymbolTable::new();
@@ -1944,4 +1944,224 @@ fn slice_with_unresolved_bound_releases_sliced_value() {
     ParsedExpression::new(expr)
         .and_then(|p| p.with_memory_limit(1_500_000).evaluate(&[&st]))
         .unwrap_or_else(|e| panic!("{expr}: the discarded sliced value must be released: {e}"));
+}
+
+// ══════════════════════════════════════════════════════════════
+// Regex cache — entry cap, memory charge, and budget fallback
+// ══════════════════════════════════════════════════════════════
+
+/// One cache entry charges `REGEX_SIZE_LIMIT + pattern.len()` (just over
+/// 1 MiB).
+const ONE_REGEX_ENTRY: usize = 1 << 20;
+
+/// When a cache entry's charge does not fit the memory budget, the regex is
+/// compiled, used, and dropped uncached and uncharged, so small memory
+/// limits keep working and the reported peak never includes the entry.
+#[test]
+fn regex_cache_falls_back_uncached_when_charge_exceeds_budget() {
+    let r = eval_bounded(
+        "[len(re_findall('x' * (i + 1), 'x+')) for i in range(3)]",
+        500_000, // well below one 1 MiB entry
+    )
+    .unwrap_or_else(|e| panic!("uncached fallback must not fail: {e}"));
+    assert_eq!(r.value.to_display_string(), "[1, 1, 1]");
+    assert!(
+        r.peak_memory < ONE_REGEX_ENTRY,
+        "fallback must not charge the entry: peak {}",
+        r.peak_memory
+    );
+}
+
+/// Distinct patterns past the budget also fall back, and each call still
+/// returns the correct match.
+#[test]
+fn regex_cache_fallback_distinct_patterns_correct_results() {
+    let r = eval_bounded(
+        "[re_findall('a' + string(i), 'a' + string(i)) for i in range(3)]",
+        500_000,
+    )
+    .unwrap_or_else(|e| panic!("uncached fallback must not fail: {e}"));
+    assert_eq!(r.value.to_display_string(), r#"[["a0"], ["a1"], ["a2"]]"#);
+    assert!(r.peak_memory < ONE_REGEX_ENTRY, "peak {}", r.peak_memory);
+}
+
+/// A single repeated pattern should hit the cache and NOT be re-charged.
+/// This is the negative control: same expression shape, same iteration count,
+/// but one constant pattern.
+#[test]
+fn regex_cache_hit_not_recharged() {
+    // 100 iterations, same pattern 'x' every time → 1 compile, 1 charge.
+    // re_findall(haystack, pattern) — haystack varies, pattern is constant.
+    let r = eval_bounded(
+        "[re_findall(string(i), 'x') for i in range(100)]",
+        2_000_000,
+    )
+    .unwrap();
+    // The comprehension should succeed.  One cached compile charges ~1 MiB;
+    // 100 iterations reuse the cache hit with no re-charge, so peak stays
+    // well under 2 MiB.
+    assert!(r.peak_memory < 2_000_000, "peak {}", r.peak_memory);
+    assert!(
+        r.peak_memory > ONE_REGEX_ENTRY,
+        "the one cached entry must be charged: peak {}",
+        r.peak_memory
+    );
+}
+
+/// The cache entry count is bounded at MAX_REGEX_CACHE_ENTRIES (32), so the
+/// memory charged for 50 distinct patterns must stay near the charge for 32
+/// (the cap) rather than scaling with 50 — the first 32 are cached and
+/// charged, the remaining 18 compile-and-discard without charge.
+#[test]
+fn regex_cache_cap_bounds_memory() {
+    // 50 distinct patterns — the first 32 are cached and charged to the
+    // memory budget; the remaining 18 compile-and-discard without charge.
+    // Peak memory should be bounded by ~32 × REGEX_SIZE_LIMIT, NOT 50 ×.
+    let peak = eval_peak("[re_findall('x', string(i)) for i in range(50)]");
+    let peak_at_cap = eval_peak("[re_findall('x', string(i)) for i in range(32)]");
+    // 50 patterns should cost roughly the same as 32 (the cap), not 50/32 more.
+    // Allow 20% headroom for per-iteration transient overhead.
+    // Integer form of `peak < peak_at_cap * 1.2`.
+    assert!(
+        peak * 5 < peak_at_cap * 6,
+        "peak memory with 50 patterns ({peak}) should be bounded near 32 patterns ({peak_at_cap}), \
+         not proportional to 50. The cache cap is not working."
+    );
+    // The 18 patterns past the cap add less than one entry's charge.
+    assert!(
+        peak - peak_at_cap < ONE_REGEX_ENTRY,
+        "patterns past the cap must not be charged: 50 = {peak}, 32 = {peak_at_cap}"
+    );
+    // At the cap, all 32 entries are charged at once.
+    assert!(
+        peak_at_cap >= 32 * ONE_REGEX_ENTRY,
+        "all 32 cached entries must be charged: peak {peak_at_cap}"
+    );
+}
+
+/// The reported peak_memory for a distinct-pattern comprehension must be
+/// at least proportional to the number of distinct patterns compiled.
+/// This is the "assert the mechanism" test: if the cache ever becomes
+/// invisible to peak_memory again, this fails.
+#[test]
+fn regex_cache_peak_memory_proportional_to_distinct_patterns() {
+    // re_findall('x', string(i)) — pattern varies each iteration.
+    let peak_1 = eval_peak("[re_findall('x', string(i)) for i in range(1)]");
+    let peak_20 = eval_peak("[re_findall('x', string(i)) for i in range(20)]");
+    // 20 distinct patterns (all under the 32-entry cap) should charge
+    // substantially more than 1.  Conservative: at least 10×.
+    assert!(
+        peak_20 > peak_1 * 10,
+        "peak_memory should scale with distinct regex patterns: 1 pattern = {peak_1}, 20 patterns = {peak_20}"
+    );
+    // The 19 extra entries each charge at least REGEX_SIZE_LIMIT.
+    assert!(
+        peak_20 - peak_1 >= 19 * ONE_REGEX_ENTRY,
+        "each extra pattern must charge a full entry: 1 = {peak_1}, 20 = {peak_20}"
+    );
+}
+
+/// REGEX_SIZE_LIMIT (1 MiB) rejects patterns whose compiled NFA exceeds the
+/// cap.  The adversarial pattern below is well over 1 MiB compiled.
+#[test]
+fn regex_size_limit_rejects_large_nfa() {
+    // The pattern `(?:a{200}){200}z` produces a compiled NFA well over 1 MiB.
+    let e = ParsedExpression::new("re_findall('a', '(?:a{200}){200}z')")
+        .and_then(|p| p.evaluate(&SymbolTable::new()))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("Invalid regex:") && e.contains("size limit"),
+        "expected regex size-limit error for large NFA pattern, got:\n{e}"
+    );
+}
+
+/// Each cached regex charges `REGEX_SIZE_LIMIT + pattern.len()`; two
+/// cached entries are live at once, so the peak is at least this.
+const TWO_REGEX_ENTRIES: usize = 2 * ONE_REGEX_ENTRY;
+
+fn unresolved_flag() -> SymbolTable {
+    let mut st = SymbolTable::new();
+    st.set(
+        "Session.Flag",
+        ExprValue::unresolved(openjd_expr::ExprType::BOOL),
+    )
+    .unwrap();
+    st
+}
+
+/// A regex cached inside a sub-expression whose value error is absorbed
+/// (an unresolved-test conditional's branch) stays cached, so its charge
+/// must survive the absorption's footprint reset. If the reset dropped it,
+/// the second pattern would be charged on top of a footprint that no
+/// longer counts the first, and the peak would report one entry, not two.
+#[test]
+fn regex_cache_charge_survives_absorbed_branch_reset() {
+    let peak = eval_peak_with(
+        "(len(re_findall('a', 'p0')) + int('nope') if Session.Flag else 0) \
+         + len(re_findall('a', 'p1'))",
+        &unresolved_flag(),
+    );
+    assert!(
+        peak > TWO_REGEX_ENTRIES,
+        "both cached regexes must be charged at once: peak {peak} <= {TWO_REGEX_ENTRIES}"
+    );
+}
+
+/// A comprehension whose body fails after caching a regex hands the cache
+/// back on its error exit; the charge must come back with it when an
+/// enclosing absorbed branch resets the footprint.
+#[test]
+fn regex_cache_charge_survives_comprehension_error_exit() {
+    let peak = eval_peak_with(
+        "([len(re_findall('a', 'p' + string(i))) + int('nope') for i in [0]] \
+         if Session.Flag else []) + [len(re_findall('a', 'q'))]",
+        &unresolved_flag(),
+    );
+    assert!(
+        peak > TWO_REGEX_ENTRIES,
+        "both cached regexes must be charged at once: peak {peak} <= {TWO_REGEX_ENTRIES}"
+    );
+}
+
+/// Nested comprehensions lend the cache child -> grandchild and back; the
+/// charges of entries cached in the inner scope must survive both the
+/// inner and the outer per-iteration resets.
+#[test]
+fn regex_cache_charge_survives_nested_comprehension_resets() {
+    let peak_1 = eval_peak("[[len(re_findall('x', string(i))) for j in [1]] for i in range(1)]");
+    let peak_20 = eval_peak("[[len(re_findall('x', string(i))) for j in [1]] for i in range(20)]");
+    assert!(
+        peak_20 > peak_1 * 10,
+        "nested comprehension must keep regex charges: 1 pattern = {peak_1}, 20 patterns = {peak_20}"
+    );
+}
+
+/// A comprehension over an unresolved iterable runs a typing pass on a
+/// child evaluator that borrows the cache; the entry it caches must stay
+/// charged when the typing pass resets the footprint, so a second
+/// distinct pattern afterwards puts two entries live at once.
+#[test]
+fn regex_cache_charge_survives_unresolved_iterable_typing() {
+    let mut st = SymbolTable::new();
+    st.set(
+        "Session.Items",
+        ExprValue::unresolved(openjd_expr::ExprType::list(openjd_expr::ExprType::STRING).unwrap()),
+    )
+    .unwrap();
+    let r = ParsedExpression::new(
+        "[len(re_findall('a', 'p0')) + len(s) for s in Session.Items] + [len(re_findall('a', 'p1'))]",
+    )
+    .and_then(|p| {
+        p.with_memory_limit(usize::MAX)
+            .with_operation_limit(DEFAULT_OPERATION_LIMIT)
+            .evaluate_with_metrics(&[&st])
+    })
+    .unwrap();
+    assert!(r.value.is_unresolved());
+    assert!(
+        r.peak_memory > TWO_REGEX_ENTRIES,
+        "both cached regexes must be charged at once: peak {} <= {TWO_REGEX_ENTRIES}",
+        r.peak_memory
+    );
 }

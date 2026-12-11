@@ -4,6 +4,98 @@ All notable changes to this crate are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.18.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-model-v0.17.0...openjd-model-v0.18.0) - 2026-12-02
+
+### Bug fixes
+
+- List Job.parameters in definition order, and refuse PATH parameter values that are not paths ([#639](https://github.com/OpenJobDescription/openjd-rs/pull/639)) ([#639](https://github.com/OpenJobDescription/openjd-rs/pull/639))
+
+- Type Task.Param and Task.RawParam from one mapping ([#638](https://github.com/OpenJobDescription/openjd-rs/pull/638)) ([#638](https://github.com/OpenJobDescription/openjd-rs/pull/638))
+
+- Check a subscript's receiver by its type, so validation refuses what a run refuses ([#626](https://github.com/OpenJobDescription/openjd-rs/pull/626)) ([#626](https://github.com/OpenJobDescription/openjd-rs/pull/626))
+
+
+### Features
+
+- [**breaking**] Decode the ENV_PARAMS template fields ([#641](https://github.com/OpenJobDescription/openjd-rs/pull/641)) ([#641](https://github.com/OpenJobDescription/openjd-rs/pull/641))
+
+- [**breaking**] Clearer template validation errors ([#634](https://github.com/OpenJobDescription/openjd-rs/pull/634)) ([#634](https://github.com/OpenJobDescription/openjd-rs/pull/634))
+
+
+## [0.17.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-model-v0.16.2...openjd-model-v0.17.0) - 2026-12-01
+
+### Bug fixes
+
+- [**breaking**] Give a chunked task parameter one representation ([#612](https://github.com/OpenJobDescription/openjd-rs/pull/612)) ([#612](https://github.com/OpenJobDescription/openjd-rs/pull/612))
+
+- Count STRING/PATH minLength/maxLength in characters at preprocess ([#615](https://github.com/OpenJobDescription/openjd-rs/pull/615)) ([#615](https://github.com/OpenJobDescription/openjd-rs/pull/615))
+
+- Leave literal paths unresolved in host-context checks ([#611](https://github.com/OpenJobDescription/openjd-rs/pull/611)) ([#611](https://github.com/OpenJobDescription/openjd-rs/pull/611))
+
+- [**breaking**] Bound ExprType nesting depth with fallible constructors ([#578](https://github.com/OpenJobDescription/openjd-rs/pull/578)) ([#578](https://github.com/OpenJobDescription/openjd-rs/pull/578))
+
+- Remove command length cap ([#561](https://github.com/OpenJobDescription/openjd-rs/pull/561)) ([#561](https://github.com/OpenJobDescription/openjd-rs/pull/561))
+
+
+### Documentation
+
+- Add quality criterion Q10, comments and specs describe the current code ([#577](https://github.com/OpenJobDescription/openjd-rs/pull/577)) ([#577](https://github.com/OpenJobDescription/openjd-rs/pull/577))
+
+
+### Performance
+
+- Parse the built-in function library once and drop needless copies in validation ([#621](https://github.com/OpenJobDescription/openjd-rs/pull/621)) ([#621](https://github.com/OpenJobDescription/openjd-rs/pull/621))
+
+- Evaluate step-level let bindings once per step in pass 8 ([#572](https://github.com/OpenJobDescription/openjd-rs/pull/572)) ([#572](https://github.com/OpenJobDescription/openjd-rs/pull/572))
+
+
+### Refactor
+
+- Build format-string validation scopes from one context, and move host requirements into their own module ([#618](https://github.com/OpenJobDescription/openjd-rs/pull/618)) ([#618](https://github.com/OpenJobDescription/openjd-rs/pull/618))
+
+
+## [0.16.2](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-model-v0.16.1...openjd-model-v0.16.2) - 2026-11-19
+
+### Miscellaneous
+
+- Updated the following local packages: openjd-expr
+
+
+## [0.16.1](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-model-v0.16.0...openjd-model-v0.16.1) - 2026-11-17
+
+### Miscellaneous
+
+- Updated the following local packages: openjd-expr
+
+
+## [0.16.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-model-v0.15.0...openjd-model-v0.16.0) - 2026-11-14
+
+### Bug fixes
+
+- Keep each float's spelling in a whole-field FLOAT range expression ([#540](https://github.com/OpenJobDescription/openjd-rs/pull/540)) ([#540](https://github.com/OpenJobDescription/openjd-rs/pull/540))
+
+- [**breaking**] Write a FLOAT given as a number the way Python's repr writes it ([#539](https://github.com/OpenJobDescription/openjd-rs/pull/539)) ([#539](https://github.com/OpenJobDescription/openjd-rs/pull/539))
+
+- Numeric strings in list parameter defaults and native list values ([#538](https://github.com/OpenJobDescription/openjd-rs/pull/538)) ([#538](https://github.com/OpenJobDescription/openjd-rs/pull/538))
+
+- Ignore white space around numeric strings everywhere they are parsed ([#530](https://github.com/OpenJobDescription/openjd-rs/pull/530)) ([#530](https://github.com/OpenJobDescription/openjd-rs/pull/530))
+
+
+## [0.15.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-model-v0.14.0...openjd-model-v0.15.0) - 2026-11-09
+
+### Bug fixes
+
+- [**breaking**] Keep task, chunk, and value counts 64-bit on wasm32 ([#482](https://github.com/OpenJobDescription/openjd-rs/pull/482)) ([#482](https://github.com/OpenJobDescription/openjd-rs/pull/482))
+
+- [**breaking**] Bugs found by the fuzz harness ([#515](https://github.com/OpenJobDescription/openjd-rs/pull/515)) ([#515](https://github.com/OpenJobDescription/openjd-rs/pull/515))
+
+- [**breaking**] Accept format strings in INT range lists and type range list elements as list items ([#486](https://github.com/OpenJobDescription/openjd-rs/pull/486)) ([#486](https://github.com/OpenJobDescription/openjd-rs/pull/486))
+
+- Build CHUNK[INT] chunks without listing values or overflowing ([#473](https://github.com/OpenJobDescription/openjd-rs/pull/473)) ([#473](https://github.com/OpenJobDescription/openjd-rs/pull/473))
+
+- [**breaking**] Cap range expression runs at 50,000 in every constructor ([#470](https://github.com/OpenJobDescription/openjd-rs/pull/470)) ([#470](https://github.com/OpenJobDescription/openjd-rs/pull/470))
+
+
 ## [0.14.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-model-v0.13.0...openjd-model-v0.14.0) - 2026-10-28
 
 ### Bug fixes

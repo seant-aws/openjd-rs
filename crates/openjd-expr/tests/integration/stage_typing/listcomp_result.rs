@@ -79,6 +79,36 @@ fn empty_result_dispatches_as_the_empty_list() {
 }
 
 #[test]
+fn empty_result_constructs_the_empty_path() {
+    // `path` has a `list[nulltype]` signature beside `list[string]`, so a
+    // comprehension that keeps no string builds `path('.')`, as
+    // `PurePosixPath()` does: a run that keeps nothing must not fail
+    // dispatch with "No matching signature for path(list[nulltype])".
+    assert_stages(
+        "path([s for s in Param.LS if s == 'z'])",
+        "unresolved[path]",
+        "path",
+        "path",
+        ".",
+    );
+    assert_stages(
+        "path([s for s in Param.LS if not Task.Param.C])",
+        "unresolved[path]",
+        "unresolved[path]",
+        "path",
+        ".",
+    );
+    assert_stages(
+        "path([] if Task.Param.C else Param.LS)",
+        "unresolved[path]",
+        "unresolved[path]",
+        "path",
+        ".",
+    );
+    assert_stages("path([]) / 'a'", "path", "path", "path", "a");
+}
+
+#[test]
 fn empty_literal_iterable_gives_the_untyped_empty_list() {
     // The body never runs and is not type-checked: `x * 2` with `x` of no
     // type is never evaluated.
@@ -94,49 +124,43 @@ fn empty_literal_iterable_gives_the_untyped_empty_list() {
 }
 
 #[test]
-fn unresolved_iterable_that_can_only_be_empty() {
+fn iterable_that_can_only_be_empty() {
     // F2 of audit rounds 5 and 6: the body of a comprehension whose
     // iterable can only be `[]` is neither run nor type-checked, whatever
     // the stage: `1` does not make it a `list[int | nulltype]`, nor
-    // `x.upper()` an error.
+    // `x.upper()` an error. A conditional whose branches give the same
+    // value is that value (2026-02 "Conditional Expressions with Unknown
+    // Conditions"), so `[] if C else []` is `[]` at every stage, and so is
+    // the comprehension.
     for expr in [
         "[1 for x in ([] if Task.Param.C else [])]",
         "[x.upper() for x in ([] if Task.Param.C else [])]",
     ] {
         assert_stages(
             expr,
-            "unresolved[list[nulltype]]",
-            "unresolved[list[nulltype]]",
+            "list[nulltype]",
+            "list[nulltype]",
             "list[nulltype]",
             "[]",
         );
     }
-    // So indexing it fails on every run.
+    // So indexing it fails on every run, with the run-time message at
+    // every stage.
     let expr = "[1 for x in ([] if Task.Param.C else [])][0]";
     let [p8, g2, rt] = states();
     let caret = "  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~";
-    for (stage, st) in [("pass 8", &p8), ("gate 2", &g2)] {
+    for (stage, st) in [("pass 8", &p8), ("gate 2", &g2), ("run time", &rt)] {
         assert_err_in(
             expr,
             st,
             stage,
             &[
-                "Index out of bounds: the list is always empty\n",
+                "Index 0 out of bounds for list of length 0\n",
                 &format!("  {expr}\n"),
                 caret,
             ],
         );
     }
-    assert_err_in(
-        expr,
-        &rt,
-        "run time",
-        &[
-            "Index 0 out of bounds for list of length 0\n",
-            &format!("  {expr}\n"),
-            caret,
-        ],
-    );
 }
 
 // ── A filter or body that fails to type ──
@@ -647,12 +671,13 @@ fn element_type_that_is_a_list_of_lists_fails_when_an_element_reaches_it() {
 #[test]
 fn type_variable_element_type_is_not_a_list_of_lists() {
     // F1 of audit round 5: a body typed with a type variable does not say
-    // what its values are; counting `list[list[T1]]` as a list of lists made
-    // the comprehension `list[nulltype]` and its index an error, though
-    // every run builds `[[1, 2]]`. (The body here is now a `list[any]`;
-    // `comprehension_too_deep`'s unit test covers `list[list[T1]]`.)
-    let [p8, g2, rt] =
-        states_with_any_list(ExprValue::make_list(vec![], ExprType::list(ExprType::INT)).unwrap());
+    // what its values are, so `list[list[T1]]` must not count as a list of
+    // lists, which would make the comprehension `list[nulltype]` and its
+    // index an error, though every run builds `[[1, 2]]`. (The body here is a
+    // `list[any]`; `comprehension_too_deep`'s unit test covers `list[list[T1]]`.)
+    let [p8, g2, rt] = states_with_any_list(
+        ExprValue::make_list(vec![], ExprType::list(ExprType::INT).unwrap()).unwrap(),
+    );
     let expr = "[(Task.Param.A + [[x]])[0] + [2] for x in Param.L][0]";
     for st in [&p8, &g2] {
         assert_eq!(

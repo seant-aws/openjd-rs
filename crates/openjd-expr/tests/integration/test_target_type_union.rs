@@ -295,9 +295,9 @@ fn optional_int_coerces_string_to_int() {
 
 // ── Union targets accept whatever their members accept ────────────────
 
-/// A union target must accept at least everything its members accept.
-/// Previously list members were skipped entirely, so adding an alternative
-/// to a target could *remove* an accepted conversion.
+/// A union target must accept at least everything its members accept,
+/// list members included, so adding an alternative to a target never
+/// *removes* an accepted conversion.
 #[test]
 fn union_target_accepts_what_its_list_member_accepts() {
     let range = ExprValue::RangeExpr(RangeExpr::from_values(vec![1, 2, 3]).unwrap());
@@ -426,7 +426,7 @@ fn list_destination_with_a_partly_symbolic_element_is_rejected() {
 /// nothing. `satisfies` must not index into its missing constraint.
 #[test]
 fn satisfies_does_not_panic_on_a_param_less_unresolved() {
-    let bare = ExprType::new(TypeCode::Unresolved, vec![]);
+    let bare = ExprType::new(TypeCode::Unresolved, vec![]).unwrap();
     assert!(!bare.satisfies(&ExprType::INT));
     assert!(bare.satisfies(&ExprType::ANY));
 }
@@ -494,8 +494,8 @@ fn unknown_source_promise_filters_unusable_union_members() {
 fn malformed_list_source_is_rejected() {
     use openjd_expr::types::TypeCode;
     for malformed in [
-        ExprType::new(TypeCode::List, vec![]),
-        ExprType::new(TypeCode::List, vec![ExprType::INT, ExprType::STRING]),
+        ExprType::new(TypeCode::List, vec![]).unwrap(),
+        ExprType::new(TypeCode::List, vec![ExprType::INT, ExprType::STRING]).unwrap(),
     ] {
         let err = ExprValue::unresolved(malformed.clone())
             .coerce(&parse_type("list[int]"), PathFormat::Posix)

@@ -247,9 +247,9 @@ impl Float64 {
     pub(crate) fn display_len(&self) -> usize {
         self.original.as_ref().map_or_else(
             || {
-                // `format_float` uses Rust's shortest finite-f64 rendering;
-                // 32 bytes is a conservative upper bound including sign,
-                // decimal point, and exponent.
+                // `format_float` writes at most 24 bytes (a sign, 17
+                // significant digits, a point and a 5-byte exponent such as
+                // `e-308`); 32 bytes is a conservative upper bound.
                 32
             },
             |s| s.len(),
@@ -293,6 +293,16 @@ impl PartialOrd<f64> for Float64 {
     fn partial_cmp(&self, other: &f64) -> Option<std::cmp::Ordering> {
         self.value.partial_cmp(other)
     }
+}
+
+/// Why a value does not fit a target under
+/// [`ExprValue::fit_with_int_widening`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueFitError {
+    /// The value is `null`, and the target does not admit `nulltype`.
+    Null,
+    /// The value's type does not fit. Carries that type.
+    Mismatch(ExprType),
 }
 
 /// A typed value during expression evaluation.
@@ -459,11 +469,25 @@ impl ExprValue {
     /// non-empty list, the join of the element types computed by
     /// [`make_list`](Self::make_list) (`[[], [1]]` holds `list[int]`
     /// elements whichever comes first).
-    fn make_list_list(v: Vec<ExprValue>, elem_type: ExprType) -> Self {
+    ///
+    /// Returns `TypeTooDeep` when `list[elem_type]` would be deeper than
+    /// [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH): such a list would have no
+    /// type.
+    fn make_list_list(
+        v: Vec<ExprValue>,
+        elem_type: ExprType,
+    ) -> Result<Self, crate::error::ExpressionError> {
+        if elem_type.depth() >= crate::MAX_TYPE_DEPTH {
+            return Err(crate::error::ExpressionError::from_kind(
+                crate::error::ExpressionErrorKind::TypeTooDeep {
+                    limit: crate::MAX_TYPE_DEPTH,
+                },
+            ));
+        }
         // Vec buffer holds ExprValues inline; only count their additional heap allocations
         let heap = v.len() * std::mem::size_of::<ExprValue>()
             + v.iter().map(|e| e.heap_size()).sum::<usize>();
-        Self::ListList(v, elem_type, heap)
+        Ok(Self::ListList(v, elem_type, heap))
     }
 
     /// Estimate the heap allocation required to build a list from `elements`.
@@ -541,6 +565,12 @@ impl ExprValue {
     /// handled by the evaluator, which hoists them to a top-level
     /// `ExprValue::unresolved(list[T])` before any list is built.
     ///
+    /// A list of lists whose element type (the elements' join, or
+    /// `hint_type` for an empty list) is already
+    /// [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH) deep is rejected with
+    /// [`TypeTooDeep`](crate::ExpressionErrorKind::TypeTooDeep): the list
+    /// would have no type. A hint the result does not use is not checked.
+    ///
     /// When called from an evaluator or function implementation that has
     /// an [`EvalContext`](crate::function_library::EvalContext), prefer
     /// [`make_list_checked`](Self::make_list_checked) so that an oversized
@@ -590,11 +620,12 @@ impl ExprValue {
         let joined =
             match crate::types::join_list_element_types(elements.iter().map(Self::expr_type)) {
                 Ok(joined) => joined,
-                Err((expected, got)) => {
+                Err(crate::types::ListJoinError::Conflict(expected, got)) => {
                     return Err(crate::error::ExpressionError::type_error(format!(
                         "make_list expected {expected} element, got {got}"
                     )))
                 }
+                Err(crate::types::ListJoinError::TooDeep(e)) => return Err(e),
             };
         // Convert empty ListList([], NULLTYPE) elements to the joined list
         // element type: in [[], [1]] the empty [] becomes ListInt([]), and
@@ -639,7 +670,7 @@ impl ExprValue {
                 crate::types::TypeCode::Path => {
                     Self::make_list_path(Vec::new(), PathFormat::host())
                 }
-                crate::types::TypeCode::List => Self::make_list_list(Vec::new(), hint_type),
+                crate::types::TypeCode::List => Self::make_list_list(Vec::new(), hint_type)?,
                 crate::types::TypeCode::RangeExpr => {
                     Self::ListList(Vec::new(), ExprType::RANGE_EXPR, 0)
                 }
@@ -686,7 +717,7 @@ impl ExprValue {
                     );
                 }
             }
-            return Ok(Self::make_list_list(elements, joined));
+            return Self::make_list_list(elements, joined);
         }
         // Nested list path/string promotion: list[path] + list[string] → list[string]
         let has_list_path = elements
@@ -701,7 +732,7 @@ impl ExprValue {
                     *e = Self::make_list_string(std::mem::take(paths));
                 }
             }
-            return Ok(Self::make_list_list(elements, joined));
+            return Self::make_list_list(elements, joined);
         }
         // Path/string promotion: mix of path and string → string
         let has_path = elements.iter().any(|e| matches!(e, Self::Path { .. }));
@@ -783,8 +814,8 @@ impl ExprValue {
                     fmt,
                 )
             }
-            _ if elements[0].is_list() => Self::make_list_list(elements, joined),
-            Self::RangeExpr(_) => Self::make_list_list(elements, ExprType::RANGE_EXPR),
+            _ if elements[0].is_list() => Self::make_list_list(elements, joined)?,
+            Self::RangeExpr(_) => Self::make_list_list(elements, ExprType::RANGE_EXPR)?,
             _ => {
                 return Err(crate::error::ExpressionError::type_error(format!(
                     "Cannot create list from {} elements",
@@ -832,25 +863,45 @@ impl ExprValue {
     }
 
     /// Coerce a string value to the given type.
+    ///
+    /// For an `int` or `float` target, white space around the number is
+    /// ignored, as for the numeric strings of Template Schemas §7.5: `" 7 "`
+    /// is `7`. White space is the Unicode `White_Space` property, which is
+    /// what [`str::trim`] removes. A `float` keeps the text it was written
+    /// with, without that white space. Error messages quote `s` as given.
     pub fn from_str_coerce(
         s: &str,
         target: &ExprType,
         path_format: PathFormat,
     ) -> Result<Self, String> {
+        Self::parse_str_as(s, target, path_format, str::trim)
+    }
+
+    /// [`Self::from_str_coerce`], with `number_text` choosing the text an
+    /// `int` or `float` target parses: [`str::trim`] for a numeric string,
+    /// the identity for the JSON transport, whose numbers are written by
+    /// [`Self::to_json_transport`] and so never padded.
+    fn parse_str_as(
+        s: &str,
+        target: &ExprType,
+        path_format: PathFormat,
+        number_text: fn(&str) -> &str,
+    ) -> Result<Self, String> {
         match target.code() {
-            TypeCode::Int => s
+            TypeCode::Int => number_text(s)
                 .parse::<i64>()
                 .map(ExprValue::Int)
                 .map_err(|e| format!("Cannot convert '{s}' to int: {e}")),
             TypeCode::Float => {
-                let v: f64 = s
+                let text = number_text(s);
+                let v: f64 = text
                     .parse()
                     .map_err(|e| format!("Cannot convert '{s}' to float: {e}"))?;
                 if v.is_infinite() || v.is_nan() {
                     return Err(format!("Cannot convert '{s}' to float"));
                 }
                 Ok(ExprValue::Float(
-                    Float64::with_str(v, s.to_string()).map_err(|e| e.to_string())?,
+                    Float64::with_str(v, text.to_string()).map_err(|e| e.to_string())?,
                 ))
             }
             TypeCode::Bool => match s.to_lowercase().as_str() {
@@ -910,14 +961,16 @@ impl ExprValue {
     /// mechanically by `tests/integration/test_coercion_drift.rs`, which
     /// sweeps sample values against target types and checks the two paths
     /// agree.
+    ///
+    /// For an unresolved value whose result type would be deeper than
+    /// [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH) (only a target that deep
+    /// can make it), the error is the
+    /// [`TypeTooDeep`](crate::ExpressionErrorKind::TypeTooDeep) message.
     pub fn coerce(self, target: &ExprType, path_format: PathFormat) -> Result<Self, String> {
         // Unresolved values carry a type constraint and nothing else, so the
         // decision has to be made entirely at the type level.
         if let ExprValue::Unresolved(constraint) = &self {
-            return match Self::coerce_type(constraint, target) {
-                Some(result_type) => Ok(ExprValue::unresolved(result_type)),
-                None => Err(format!("Cannot coerce {constraint} to {target}")),
-            };
+            return Self::coerce_unresolved(constraint, target).map_err(|e| e.message());
         }
         // Step 1: already acceptable, so pass through untouched.
         let source_type = self.expr_type();
@@ -944,7 +997,38 @@ impl ExprValue {
                 return Ok(converted);
             }
         }
+        // openjd-model's template validation gives this message for an
+        // attribute's list of lists before any value is known
+        // (`add_coercion_error` in its `format_strings/host_requirements.rs`); its test
+        // `the_list_of_lists_message_is_job_creations` pins the two.
         Err(format!("Cannot coerce {source_type} to {target}"))
+    }
+
+    /// This value where `target` is required, with no conversion except
+    /// `int` to `float`, element-wise in lists: the value unchanged when
+    /// its type [satisfies](ExprType::satisfies) `target`, the value with
+    /// each `int` widened when only that fits, and an error otherwise. A
+    /// `null` is an error unless `target` admits `nulltype`.
+    ///
+    /// For a concrete value. [`ExprType::fit_with_int_widening`] is the
+    /// static half of this, and checks the type of an `Unresolved` one.
+    pub fn fit_with_int_widening(self, target: &ExprType) -> Result<ExprValue, ValueFitError> {
+        if matches!(self, ExprValue::Null) && !ExprType::NULLTYPE.satisfies(target) {
+            return Err(ValueFitError::Null);
+        }
+        let t = self.expr_type();
+        if t.satisfies(target) {
+            return Ok(self);
+        }
+        let widened = t.widen_int();
+        if widened.satisfies(target) {
+            // `widened` is concrete and differs from `t` only where an `int`
+            // became a `float`, so coercion performs exactly that widening.
+            return self
+                .coerce(&widened, PathFormat::Posix)
+                .map_err(|_| ValueFitError::Mismatch(t));
+        }
+        Err(ValueFitError::Mismatch(t))
     }
 
     /// The types a value of type `source` may be converted *to* in order to
@@ -1147,7 +1231,7 @@ impl ExprValue {
         r: &crate::range_expr::RangeExpr,
         dest: &ExprType,
     ) -> Result<Self, String> {
-        if !ExprType::list(ExprType::INT).satisfies(dest) {
+        if !ExprType::fixed(ExprType::list(ExprType::INT)).satisfies(dest) {
             return Err(format!(
                 "Cannot coerce range_expr to {dest}: a range expression only \
                  implicitly coerces to list[int] (use list() for an explicit \
@@ -1159,10 +1243,10 @@ impl ExprValue {
         // Cap the materialization at the evaluator's default operation limit:
         // a range longer than that could not have been built as a list
         // through any budgeted path either.
-        if r.len_u64() > crate::eval::DEFAULT_OPERATION_LIMIT as u64 {
+        if r.len() > crate::eval::DEFAULT_OPERATION_LIMIT as u64 {
             return Err(format!(
                 "Cannot coerce range_expr of {} elements to list[int] (maximum {})",
-                r.len_u64(),
+                r.len(),
                 crate::eval::DEFAULT_OPERATION_LIMIT
             ));
         }
@@ -1189,6 +1273,37 @@ impl ExprValue {
         ExprValue::make_list(coerced?, elem_type.clone()).map_err(|e| e.to_string())
     }
 
+    /// [`Self::coerce`] with its error as an [`ExpressionError`]: a
+    /// `TypeTooDeep` from coercing an unresolved value keeps its kind (so
+    /// static typing never absorbs it, as it does any other value error),
+    /// and every other error is the message as an `Other` error.
+    ///
+    /// [`ExpressionError`]: crate::error::ExpressionError
+    pub(crate) fn coerce_keeping_kind(
+        self,
+        target: &ExprType,
+        path_format: PathFormat,
+    ) -> Result<Self, crate::error::ExpressionError> {
+        if let ExprValue::Unresolved(constraint) = &self {
+            return Self::coerce_unresolved(constraint, target);
+        }
+        self.coerce(target, path_format)
+            .map_err(crate::error::ExpressionError::new)
+    }
+
+    /// [`Self::coerce`] of an `Unresolved(constraint)` value.
+    fn coerce_unresolved(
+        constraint: &ExprType,
+        target: &ExprType,
+    ) -> Result<Self, crate::error::ExpressionError> {
+        match Self::coerce_type(constraint, target)? {
+            Some(result_type) => Ok(ExprValue::unresolved(result_type)),
+            None => Err(crate::error::ExpressionError::new(format!(
+                "Cannot coerce {constraint} to {target}"
+            ))),
+        }
+    }
+
     /// The type-level counterpart of [`Self::coerce`], for unresolved values.
     ///
     /// Returns the type the coerced value would have, or `None` if no rule
@@ -1200,17 +1315,24 @@ impl ExprValue {
     /// The mirror is maintained by hand;
     /// `tests/integration/test_coercion_drift.rs` checks it stays consistent
     /// with the concrete path.
-    fn coerce_type(source: &ExprType, target: &ExprType) -> Option<ExprType> {
+    ///
+    /// Returns [`ExpressionErrorKind::TypeTooDeep`](crate::ExpressionErrorKind::TypeTooDeep)
+    /// if the union of result types would be deeper than
+    /// [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH).
+    fn coerce_type(
+        source: &ExprType,
+        target: &ExprType,
+    ) -> Result<Option<ExprType>, crate::error::ExpressionError> {
         // An unresolved constraint may itself be unresolved; the innermost
         // constraint is what the resolved value's type will be.
         if source.code() == TypeCode::Unresolved {
-            return source
-                .params()
-                .first()
-                .and_then(|inner| Self::coerce_type(inner, target));
+            return match source.params().first() {
+                Some(inner) => Self::coerce_type(inner, target),
+                None => Ok(None),
+            };
         }
         if !target.denotes_runtime_values() {
-            return None;
+            return Ok(None);
         }
         // A concrete value can never have a type variable in its type, so an
         // unbound variable in a source constraint reads as a wildcard: the
@@ -1224,7 +1346,7 @@ impl ExprValue {
         // of no common element type.
         let erased;
         let source = if source.is_symbolic() {
-            erased = source.erase_type_vars();
+            erased = source.erase_type_vars()?;
             &erased
         } else {
             source
@@ -1243,29 +1365,30 @@ impl ExprValue {
                     .filter(|m| m.denotes_runtime_values())
                     .cloned()
                     .collect();
-                return Some(ExprType::union(usable));
+                return ExprType::union(usable).map(Some);
             }
-            return Some(target.clone());
+            return Ok(Some(target.clone()));
         }
         // A union source resolves to exactly one of its members. Keep the
         // members that have a rule and union their results; dropping the
         // rest is what lets `unresolved[int | list[int]]` coerce to `int`.
         if source.code() == TypeCode::Union {
-            let result_types: Vec<_> = source
-                .params()
-                .iter()
-                .filter_map(|member| Self::coerce_type(member, target))
-                .collect();
+            let mut result_types = Vec::new();
+            for member in source.params() {
+                if let Some(t) = Self::coerce_type(member, target)? {
+                    result_types.push(t);
+                }
+            }
             return if result_types.is_empty() {
-                None
+                Ok(None)
             } else {
-                Some(ExprType::union(result_types))
+                ExprType::union(result_types).map(Some)
             };
         }
         // Step 1: satisfaction — the value passes through unchanged, so the
         // result keeps the source type rather than widening to the target.
         if source.satisfies(target) {
-            return Some(source.clone());
+            return Ok(Some(source.clone()));
         }
         // Step 2: conversion. The concrete path picks the first destination
         // its payload converts to; without the payload no single destination
@@ -1278,9 +1401,9 @@ impl ExprValue {
             .filter_map(|dest| Self::convert_type(source, dest))
             .collect();
         if result_types.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(ExprType::union(result_types))
+            ExprType::union(result_types).map(Some)
         }
     }
 
@@ -1295,7 +1418,7 @@ impl ExprValue {
         // path, and producing the same `list[int]` it produces — not the
         // destination, which may be wider.
         if source.code() == TypeCode::RangeExpr && dest.code() == TypeCode::List {
-            let list_int = ExprType::list(ExprType::INT);
+            let list_int = ExprType::fixed(ExprType::list(ExprType::INT));
             return list_int.satisfies(dest).then_some(list_int);
         }
         // Every well-formed list/list pair is accepted: an
@@ -1488,7 +1611,9 @@ impl ExprValue {
         let s = value
             .as_str()
             .ok_or_else(|| format!("Expected string value for {target}"))?;
-        ExprValue::from_str_coerce(s, target, path_format)
+        // Transport numbers are exact: the white space a numeric string may
+        // have (Template Schemas §7.5) is not part of the transport format.
+        ExprValue::parse_str_as(s, target, path_format, |t| t)
     }
 
     /// Returns `true` if this value is a list variant.
@@ -1597,6 +1722,17 @@ impl ExprValue {
     }
 
     /// The [`ExprType`] of this value.
+    ///
+    /// An `Unresolved(T)` is `unresolved[T]`, which is as deep as `T`. A
+    /// `ListList` is `list[E]` for its element type hint `E`, one level
+    /// deeper than `E`, so when the hint is already
+    /// [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH) deep there is no such type
+    /// and the `ListList` is `list[any]`: still a list, with the elements'
+    /// type read as unknown. No list the language builds has such a hint
+    /// (list values nest at most two lists), so only a `ListList` built
+    /// through the Rust API with one gets the fallback. Static typing then
+    /// reads such a value as `list[any]`, so it can accept an expression on
+    /// it that a run rejects with `TypeTooDeep`.
     pub fn expr_type(&self) -> ExprType {
         match self {
             Self::Null => ExprType::NULLTYPE,
@@ -1605,14 +1741,18 @@ impl ExprValue {
             Self::Float(_) => ExprType::FLOAT,
             Self::String(_) => ExprType::STRING,
             Self::Path { .. } => ExprType::PATH,
-            Self::ListBool(_) => ExprType::list(ExprType::BOOL),
-            Self::ListInt(_) => ExprType::list(ExprType::INT),
-            Self::ListFloat(_) => ExprType::list(ExprType::FLOAT),
-            Self::ListString(_, _) => ExprType::list(ExprType::STRING),
-            Self::ListPath(_, _, _) => ExprType::list(ExprType::PATH),
-            Self::ListList(_, elem_type, _) => ExprType::list(elem_type.clone()),
+            Self::ListBool(_) => ExprType::fixed(ExprType::list(ExprType::BOOL)),
+            Self::ListInt(_) => ExprType::fixed(ExprType::list(ExprType::INT)),
+            Self::ListFloat(_) => ExprType::fixed(ExprType::list(ExprType::FLOAT)),
+            Self::ListString(_, _) => ExprType::fixed(ExprType::list(ExprType::STRING)),
+            Self::ListPath(_, _, _) => ExprType::fixed(ExprType::list(ExprType::PATH)),
+            Self::ListList(_, elem_type, _) => ExprType::list(elem_type.clone())
+                .unwrap_or_else(|_| ExprType::fixed(ExprType::list(ExprType::ANY))),
             Self::RangeExpr(_) => ExprType::RANGE_EXPR,
-            Self::Unresolved(t) => ExprType::unresolved(t.clone()),
+            // `unresolved[T]` is as deep as `T`, so this cannot fail; the
+            // fallback keeps the method total all the same.
+            Self::Unresolved(t) => ExprType::unresolved(t.clone())
+                .unwrap_or_else(|_| ExprType::fixed(ExprType::unresolved(ExprType::ANY))),
         }
     }
 
@@ -1789,12 +1929,12 @@ impl ExprValue {
             }
             (Self::ListInt(elems), Self::RangeExpr(r))
             | (Self::RangeExpr(r), Self::ListInt(elems)) => {
-                // O(1) uncharged length check first — len_u64() is an exact
+                // O(1) uncharged length check first — len() is an exact
                 // count, at most MAX_RANGE_EXPR_LEN — matching
                 // the list arms. Then walk the range lazily (never
                 // materializing it), charged per comparison performed;
                 // equal lengths guarantee the zip covers both sides.
-                if elems.len() as u64 != r.len_u64() {
+                if elems.len() as u64 != r.len() {
                     return Ok(false);
                 }
                 for (e, rv) in elems.iter().zip(r.iter()) {
@@ -1943,28 +2083,87 @@ impl<'a> Iterator for ListIter<'a> {
 
 impl<'a> ExactSizeIterator for ListIter<'a> {}
 
-#[allow(
-    missing_docs,
-    reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
-)]
+/// Write a float the way CPython's `repr(float)` writes it (Expression
+/// Language §1.3.4): the fewest significant digits that read back as the same
+/// `f64`; of several such strings, the one nearest the exact value; and of
+/// two equally near, the one whose last digit is even.
+///
+/// The notation follows `repr`: fixed point with at least one digit after the
+/// point (`2.0`, `0.0001`, `1000000000000000.0`) when `1e-4 <= |f| < 1e16`,
+/// otherwise exponent notation with an explicit sign and at least two exponent
+/// digits (`1e+16`, `1e-05`, `1.5e+300`).
+///
+/// One intended difference from `repr`: zero is always `0.0`, never `-0.0`,
+/// because the expression language normalizes -0.0 to 0.0 ([`Float64::new`]).
+/// A non-finite value, which a [`Float64`] never holds, is written as Rust
+/// writes it (`NaN`, `inf`, `-inf`).
+#[must_use]
 pub fn format_float(f: f64) -> String {
     if f == 0.0 {
         return "0.0".to_string();
     }
-    let abs = f.abs();
-    if !(1e-4..1e16).contains(&abs) {
-        let rendered = format!("{f:e}");
-        if let Some((mantissa, exponent)) = rendered.split_once('e') {
-            if let Ok(exponent) = exponent.parse::<i32>() {
-                return format!("{mantissa}e{exponent:+03}");
+    if !f.is_finite() {
+        return f.to_string();
+    }
+    let mut buf = ryu::Buffer::new();
+    let (negative, digits, point) = decimal_digits(buf.format_finite(f));
+    let mut out = String::with_capacity(digits.len() + 8);
+    if negative {
+        out.push('-');
+    }
+    // `point` places the decimal point: the value is 0.<digits> * 10^point.
+    // CPython's `repr` uses fixed notation for -4 < point <= 16.
+    if (-3..=16).contains(&point) {
+        if point <= 0 {
+            out.push_str("0.");
+            out.extend(std::iter::repeat_n('0', point.unsigned_abs() as usize));
+            out.push_str(&digits);
+        } else {
+            let point = point as usize;
+            if digits.len() > point {
+                out.push_str(&digits[..point]);
+                out.push('.');
+                out.push_str(&digits[point..]);
+            } else {
+                out.push_str(&digits);
+                out.extend(std::iter::repeat_n('0', point - digits.len()));
+                out.push_str(".0");
             }
         }
-        rendered
-    } else if f.fract() == 0.0 {
-        format!("{}.0", f as i64)
     } else {
-        f.to_string()
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let exponent = point - 1;
+        out.push_str(&format!("e{exponent:+03}"));
     }
+    out
+}
+
+/// Split ryu's output for a finite, nonzero `f64` into its sign, its
+/// significant digits (no leading or trailing zeros), and the position of the
+/// decimal point, so that the value is `0.<digits> * 10^point`.
+///
+/// ryu writes either fixed notation (`0.001`, `123.45`, `100.0`) or exponent
+/// notation (`1e20`, `1.5e-7`); both are read here.
+fn decimal_digits(text: &str) -> (bool, String, i32) {
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, exponent) = match text.split_once('e') {
+        Some((m, e)) => (m, e.parse::<i32>().expect("ryu writes a decimal exponent")),
+        None => (text, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{int_part}{frac_part}");
+    let trimmed = all.trim_start_matches('0');
+    let leading_zeros = (all.len() - trimmed.len()) as i32;
+    let digits = trimmed.trim_end_matches('0').to_string();
+    let point = int_part.len() as i32 - leading_zeros + exponent;
+    (negative, digits, point)
 }
 
 /// Write `items` into `buf` as a JSON array, rendering each element with

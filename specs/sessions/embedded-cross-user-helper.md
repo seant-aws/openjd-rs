@@ -34,7 +34,8 @@ Session::with_config(user=job-user)
   │           --auth-token <TOKEN>
   │    (1 second login cost, paid once; token passed as CLI arg)
   │
-  └─ Dup helper stdin fd → cancel_writer (for cancel_action from any thread)
+  └─ Dup helper stdin fd → cancel_writer (for cancel_action and cancel handles
+       from any thread)
        │
        └─ Helper process (running as job-user)
             ├─ Parses --auth-token from argv at startup
@@ -48,6 +49,7 @@ Session::with_config(user=job-user)
 session.enter_environment(...)   ─── stdin JSON (+token) ──→ helper ──→ fork/exec onEnter
 session.run_task(...)            ─── stdin JSON (+token) ──→ helper ──→ fork/exec command
 session.cancel_action(...)       ─── cancel_writer (+token) ──→ helper stdin ──→ killpg child
+  (before Run: held by the run gate, then sent after Run through the helper's stdin)
 session.cleanup()                ─── {"shutdown":true, "token":...} ──→ helper exits
 ```
 
@@ -71,6 +73,11 @@ The directory starts at 0o700, then group ownership is set to the job
 user's group, then permissions are widened to 0o750 (owner rwx, group
 r-x). The helper binary inside is chmod'd 0o750 with the same group. The
 job user can traverse and execute but cannot write or delete.
+
+Both the chown-then-widen steps go through `chown_group_then_widen()` in
+`embedded_files.rs`, which fails closed: a failed group lookup, chown, or
+chmod aborts session construction with `SessionError::PathPermissions`, and
+the 0o750 widen never happens without the group set.
 
 ### Windows permissions
 
@@ -369,11 +376,14 @@ the kernel closes the helper's last handle to the job, which fires
 `KILL_ON_JOB_CLOSE` and terminates every workload still in the job.
 
 This is the cleanup path on Windows. The
-`kill_process_tree(child_pid)` walk in `runner_win::handle_cancel`
+`kill_process_tree(child_pid, None)` walk in `runner_win::handle_cancel`
 handles the *cooperative* cancel case (`Cancel::Terminate` /
 `NotifyThenTerminate`) and exists primarily so the runner can return a
 prompt `exited` response to the session; the Job Object is what
-guarantees no leaks on the *abnormal-exit* path.
+guarantees no leaks on the *abnormal-exit* path. The walk validates
+parent/child edges by creation time so a reused PID can't pull an
+unrelated process into the tree (see
+[subprocess.md](subprocess.md#process-tree-killing)).
 
 `runner_win::run_command` also explicitly calls
 `AssignProcessToJobObject(job, workload_handle)` after spawn. This is
@@ -442,18 +452,33 @@ fresh 22-byte `getrandom` buffer), formats the helper argv as
 `[helper_path, "--auth-token", <TOKEN>]`, and stores the string on the
 struct. `send_command` takes the caller's serde_json body and merges
 `"token"` into it before writing; callers cannot forget to include it.
-`auth_token` exposes the string so `run_via_helper` can include it when
-writing cancel commands through the dup'd `cancel_writer` (which doesn't
-go through `send_command`).
+`auth_token` exposes the string so the session can store it and include it
+in the cancel commands it writes through the dup'd `cancel_writer` (which
+doesn't go through `send_command`).
 
 Reading is done via the `AsyncHelperReader` trait (see below).
 
 ### Cancel via dup'd stdin fd
 
 At spawn time, the helper's stdin fd is `dup()`d into a separate `File` handle
-stored as `Session.cancel_writer`. This allows `cancel_action` to write cancel
-commands to the helper's stdin from any thread, even while the helper struct
-is owned by a runner during action execution.
+stored as `Session.cancel_writer`, an `Arc<File>`. This allows `cancel_action`
+and `SessionCancelHandle::cancel` to write cancel commands to the helper's
+stdin from any thread, even while the helper struct is owned by a runner during
+action execution. A failed dup fails session setup, so a session with a helper
+always has this pipe.
+
+This is the only dup the cancel paths use. Every `SessionCancelHandle` shares
+the session's `Arc<File>` (`&File` implements `Write`), so getting a handle
+can't fail. `run_via_helper` writes its own cancel commands (the timeout, a
+bare token cancel, and a cancel held before Run) with `send_command`, through
+the helper's own stdin, which the runner owns during the action. So no cancel
+depends on a dup made after setup, which could fail when the process is out
+of file descriptors. (If the runner and each handle took their own dup, a
+failed one would leave a timeout, a bare token cancel, or a handle cancel
+after Run with nothing to write, and the action would run to completion
+while reported `Canceled`.) A test-only seam,
+`Session::fail_cancel_pipe_dup_for_test` (feature `test-utils`), makes every
+later dup of the pipe fail, so tests check that no cancel path needs one.
 
 ```rust
 // In CrossUserHelper::spawn:
@@ -461,15 +486,17 @@ let raw_fd = child_stdin.as_raw_fd();
 let dup_fd = nix::unistd::dup(raw_fd)?;
 let cancel_writer = File::from_raw_fd(dup_fd);
 
-// In Session::cancel_action (token is the helper's 22-char auth_token):
-if let Some(ref mut writer) = self.cancel_writer {
-    writeln!(
-        writer,
-        r#"{{"token":"{token}","cancel":"NOTIFY_THEN_TERMINATE","notifyPeriodInSeconds":5}}"#,
-        token = self.helper_auth_token,
-    )?;
-    writer.flush()?;
-}
+// In Session::cancel_action (token is the helper's 22-char auth_token;
+// method is the action's recorded cancel method). The action's run gate
+// writes now if the helper has the action's Run command, and otherwise
+// holds the cancel for run_via_helper (see "Cancel before Run" below):
+run_gate.deliver_cancel(time_limit, || {
+    if let Some(ref writer) = self.cancel_writer {
+        let line = format!("{}\n", helper_cancel_line(token, method, time_limit));
+        writer.write_all(line.as_bytes())?;  // one write per line
+        writer.flush()?;
+    }
+});
 ```
 
 The session stores the token string alongside the `cancel_writer` so the
@@ -478,11 +505,220 @@ a runner). The token is copied once at helper spawn and never mutated.
 Because the alphabet excludes `"` and `\`, the token can be embedded
 verbatim in the JSON literal — no escaping required.
 
+### Choosing the cancel command
+
+Every cancel command the session writes comes from one builder,
+`cross_user_helper::helper_cancel_line(token, method, time_limit)`.
+`cancel_action` and `SessionCancelHandle::cancel` call it with the caller's
+`time_limit`; `run_via_helper`'s timeout and bare-token branches call it with
+no `time_limit`; and `run_via_helper` calls it for a cancel held before Run
+with that cancel's `time_limit` (see [Cancel before Run](#cancel-before-run)). It picks the wire method the way the same-user loop picks its
+signal (`subprocess.rs`):
+
+| Action's cancel method | Command |
+|---|---|
+| `Terminate` (including an action that declares no cancelation, and `run_subprocess`) | `TERMINATE`, whatever the `time_limit` |
+| `NotifyThenTerminate { terminate_delay }` | grace = the smaller of `time_limit` and `terminate_delay` (`terminate_delay` alone without a `time_limit`), truncated to whole seconds; `TERMINATE` if that is 0, else `NOTIFY_THEN_TERMINATE` with that many seconds |
+
+`notifyPeriodInSeconds` is a whole number of seconds, so a grace under one
+second (a sub-second `time_limit`, or `Some(0)`) gives `TERMINATE`: truncating
+never extends the grace past the caller's bound. The same-user loop keeps the
+sub-second grace (it notifies and kills after the exact `Duration`), which the
+wire can't express.
+
+The method is the one `runner::cancel_method_for_action` resolves for the
+action that will run, recorded in the shared cancel state once any wrap hook
+has been applied. The session resolves it against the action's symbol table
+before the script's `let` bindings, and the runner after them. They agree for
+every cancelation a template can declare, because validation keeps
+cancelation fields at template scope; a job built through the API whose
+cancelation refers to a `let` binding fails to resolve in the session and gets
+the command below. When no method is recorded because it failed to resolve,
+a cancel after Run from `cancel_action` or the handle passes the builder a `NotifyThenTerminate` whose
+grace is the `time_limit`, or `DEFAULT_CANCEL_NOTIFY_PERIOD_SECS` (5) without
+one; so a `time_limit` under one second gives `TERMINATE`. A cancel that lands
+before the method is recorded is also before Run, so the run gate holds it and
+`run_via_helper` builds its command from the runner's method (below).
+
+### Cancel before Run
+
+The helper applies a cancel only while it runs a command. With no command
+running, the Unix helper reads a cancel line and drops it (`helper/src/main.rs`
+`run_unix`); the Windows helper's stdin thread queues it, and the next Run
+applies it (`run_windows`, `runner_win.rs`). `cancel_action` and
+`SessionCancelHandle` find an action as soon as it registers, which is before
+`run_via_helper` writes the Run command, so a cancel in that window was lost on
+Unix. Each action registers a
+`cross_user_helper::HelperRunGate`, which orders these cancels against Run
+under one lock:
+
+- `cancel_action` and the handle call `HelperRunGate::deliver_cancel`. Once
+  Run is written, it writes their command at once. Before that, it holds the
+  cancel's `time_limit` and writes nothing; a later cancel before Run
+  replaces it, as the same-user loop reads only the watch channel's latest
+  value.
+- `run_via_helper` calls `HelperRunGate::start_run`, which writes Run and
+  then the held cancel, if any, before it releases the lock. That command is
+  `helper_cancel_line(None, config.cancel_method, time_limit)` (`send_command`
+  adds the token), the
+  runner's method with the held `time_limit`, which is what the same-user
+  loop applies. It goes through the helper's own stdin (`send_command`). If
+  that write fails, the action isn't failed: the run loop goes on reading
+  the helper's responses.
+
+So every one of these cancels follows Run in pipe order, and it is written
+once: by the canceller or by `run_via_helper`, never both. As on the same-user
+path, which spawns the process and then signals it, the action starts and is
+then cancelled by its own method. Refusing to send Run would also stop the
+work, but the action would then end without starting, unlike same-user.
+`run_via_helper` counts a held cancel as delivered: it alone makes the exit
+`Canceled` (a guard, since the session's cancellers have already sent the
+watch value), and neither the timeout nor the token branch sends a second
+command. The canceller sends the watch value before it writes or holds the
+command, and cancels the token last, so a helper that kills the process and
+reports its exit at once still has the exit classified `Canceled`, and the
+token branch still sees the watch has fired. Each cancel command is one
+write of a whole line, so on Unix (a write under `PIPE_BUF` is atomic) two
+cancel commands written at the same moment (a handle and the timeout or
+token branch, which write through the helper's buffered stdin and flush
+it after each command) don't interleave. The lock also keeps a cancel line out of the middle of a Run line
+longer than the pipe's atomic write size. Each action has its own gate, so a
+held cancel for an action whose Run is never written (its setup failed) is
+dropped with it. The gate isn't closed when the action ends: a cancel that
+lands after the action exits is written to a helper with no command running,
+as before (dropped on Unix, queued for the next Run on Windows). Only a
+session with a helper uses the gate; a same-user session writes a
+test-injected cancel pipe at once.
+
+A test-only hook (`Session::set_before_helper_run_hook_for_test`, feature
+`test-utils`) runs right before `start_run` takes the lock, so a test can
+cancel in this window deterministically.
+
+A test-only `#[path]` include of `helper/src/protocol.rs` (as for
+`framer.rs`) parses every command the builder produces with the helper's own
+`Command` deserializer.
+
 ### Timeout
 
 Action timeouts use `tokio::time::sleep` in a `select!` branch within the
 async `run_via_helper`. When the timeout fires, a cancel command is written
-to the helper's stdin via the `cancel_writer`. No OS thread needed.
+to the helper's stdin with `send_command`. No OS thread needed.
+
+The `select!` is `biased`, with the token cancel and timeout branches ahead of
+the helper's responses, as in the same-user loop (see
+[subprocess.md § Why `biased` in select!](subprocess.md#why-biased-in-select)).
+While the command writes output faster than the loop handles it, the reader
+thread keeps a response queued, so a response is ready on every poll, and a
+branch polled after the responses would not run until the output stopped
+(`timeout_fires_while_output_floods`, `bare_token_cancel_fires_while_output_floods`).
+Each response `next_response` returns charges the task's cooperative budget,
+so the task still yields, and when it is polled again the token and timeout
+branches are checked first. When both are ready on one poll, the token cancel is handled first
+(`token_cancel_comes_before_a_timeout_due_at_the_same_poll`).
+
+Before the timeout or token branch writes its cancel command, it handles the
+responses already queued (`HelperResponses::handle_queued`): as many as
+`AsyncHelperReader::queued_responses` counts at that moment, plus one more,
+which is a response that arrived since or the helper's closed stdout. If they
+include the command's `exited`, the helper runs no command; if the helper's
+stdout has closed, the helper has exited and can't take a cancel (on POSIX
+the command may still run, see
+[Helper exit during an action](#helper-exit-during-an-action)). Either way no
+cancel is written and the action ends there: `Timeout` or `Canceled`, with the
+exit code when there is one, as the same-user loop classifies a timeout or
+cancel that comes due with the exit. This keeps a cancel from reaching an idle
+helper, which the Windows helper would apply to its next Run (see
+[Cancel before Run](#cancel-before-run)). Otherwise the cancel is written after
+that output. The count is fixed when the branch fires, so a command that keeps
+writing delays its cancel by at most the output already queued, and the drain
+stops at `PRE_CANCEL_RESPONSE_LIMIT` (1024) responses, so an `exited` queued
+behind more output than that is not seen and the cancel is written
+(`the_pre_cancel_drain_stops_at_its_limit`). The reader thread's channel is
+unbounded, so when each response costs more to handle than the helper takes to
+write it (a slow log callback, for example), the queue grows during a flood.
+The cancel is then written once the task next polls the timeout, after at most
+one cooperative budget's worth of responses (128 on tokio) and the drain
+(`real_reader_flood_writes_the_timeout_cancel_on_time` checks it is within
+500 ms with a 20 µs cost per response); a slower log callback makes that
+proportionally later. The action ends once the queued output before the
+command's `exited` has been handled. A cancel can
+still reach an idle Windows helper when the command exits after the count is
+taken and before the helper reads the cancel, and through a late
+`cancel_action` / `SessionCancelHandle` (below).
+
+### External cancel token
+
+A cross-user action can also be canceled through the session-wide
+`SessionConfig.cancel_token` with a bare `token.cancel()`, rather than through
+`cancel_action` / `SessionCancelHandle`. Each action's token is a child of it.
+`run_via_helper` takes the per-action
+`CancellationToken` and awaits it in its own `select!` branch, ahead of the
+timeout and the helper's responses, mirroring the same-user loop. When that branch fires, unless the responses already queued
+end the action (see [Timeout](#timeout)), it writes a cancel command to the
+helper's stdin with `send_command` (which adds the token), built from the
+action's configured cancel method and no
+`time_limit`, as the timeout branch does (see
+[Choosing the cancel command](#choosing-the-cancel-command)): `TERMINATE` for a `TERMINATE` action, `NOTIFY_THEN_TERMINATE`
+with the declared grace period otherwise, which is what the same-user loop
+applies for a token cancel. The exit is classified `Timeout` if the timeout
+fired, otherwise `Canceled` when the watch channel fired, the token is
+cancelled, **or** a cancel held before Run was written.
+
+`run_via_helper` itself sends at most one cancel command per action, whichever
+of the timeout, a bare token cancel and a cancel held before Run comes first. As in the same-user loop,
+the timeout branch is disabled once a cancel has been delivered, so a cancel
+whose grace period outlasts the timeout still ends `Canceled`, and a later
+token cancel doesn't follow a timeout with a second command (which would reset
+the helper's escalation deadline). Once Run is written, `cancel_action` /
+`SessionCancelHandle` always write their own command, so a later handle cancel
+can still shorten or reset the helper's deadline; before Run the gate keeps only
+the latest one.
+
+`cancel_action` / `SessionCancelHandle` fire the watch channel and write the
+pipe command (or have the run gate hold it) before canceling the token, so the token branch
+checks `cancel_request_rx.has_changed()` and skips a second write when the
+watch channel already delivered — only a bare token cancel reaches the helper
+through this branch.
+
+### Helper exit during an action
+
+The helper can exit while it runs a command without sending the command's
+`exited` response, so its stdout closes first. A final line with no newline,
+under `MAX_RESPONSE_LINE_LENGTH` bytes (the helper's `fit_out_payload` keeps
+each `out` response, newline included, within that size), is a helper that
+exited while it wrote a response. The reader thread
+(`relay_helper_responses`, shared by both platforms) sends it if it parses as
+a whole response, and otherwise drops it and ends the stream as at EOF. When
+the timeout has fired or a cancel was requested (the same three conditions as
+an `exited` response: the watch channel, the token, or a cancel held before
+Run and written after it), `run_via_helper` classifies the action as an
+`exited` response would,
+`Timeout` before `Canceled`, through `subprocess::stop_requested_state`, which
+the same-user loop uses too. The
+result has no exit code and keeps the output read so far, and the session
+logs a warning that the helper exited during the cancel or timeout. The stop
+was asked for, so the closed pipe is not reported as a helper failure.
+
+The helper's exit does not end the command on every platform:
+
+- **Windows**: the helper's Job Object (`KILL_ON_JOB_CLOSE`, see
+  [Windows runner: Job Object kill-on-close](#windows-runner-job-object-kill-on-close)) terminates
+  the command when the helper exits. Creating the job is best-effort, and a
+  helper without one leaves the command running.
+- **POSIX**: the runner starts the command in its own process group
+  (`process_group(0)` in `helper/src/runner.rs`) and sets no parent-death
+  signal, so the command keeps running after the helper exits, including
+  through the rest of a `NOTIFY_THEN_TERMINATE` grace period.
+
+This differs from the Python reference, which has no helper. It reports
+`CANCELED` or `TIMEOUT` only after the process it started has exited, and
+always with that process's exit code.
+
+With no timeout and no cancel, closed stdout is a helper failure:
+`SessionError::HelperCommunication("Helper process closed stdout unexpectedly")`.
+
+The session doesn't restart the helper in either case (see
+[Resolved Decisions](#resolved-decisions)).
 
 ### Helper ownership during actions
 
@@ -492,7 +728,8 @@ borrow conflicts with `&mut self` on Session:
 ```rust
 // In Session::enter_environment:
 let mut runner = EnvironmentScriptRunner::new(...)
-    .with_helper(self.helper.take().unwrap());
+    .with_helper(self.helper.take().unwrap())
+    .with_helper_run_gate(run_gate);  // from cancel.set_action
 
 let result = self.drive_action(runner.enter(...), &mut rx, &id).await?;
 
@@ -511,6 +748,10 @@ Both platforms use a reader thread + `tokio::sync::mpsc` channel:
 ```rust
 trait AsyncHelperReader: Send {
     fn next_response(&mut self) -> NextResponseFuture<'_>;
+    // rx.len(): responses queued now.
+    fn queued_responses(&self) -> usize;
+    // rx.try_recv(): Ready(response), Empty, or Closed (stdout closed).
+    fn try_next_response(&mut self) -> QueuedResponse;
 }
 
 struct UnixAsyncHelperReader {
@@ -521,28 +762,26 @@ struct UnixAsyncHelperReader {
 impl UnixAsyncHelperReader {
     fn new(stdout: ChildStdout) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let thread = std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => { if tx.send(serde_json::from_str(&line)).is_err() { break; } }
-                    Err(_) => break,
-                }
-            }
-        });
+        let thread = std::thread::spawn(move || relay_helper_responses(stdout, &tx));
         Self { rx, _thread: Some(thread) }
     }
 }
 ```
 
+`relay_helper_responses` is the thread body on both platforms. It reads
+the pipe a line at a time, sends each whole line as a parsed response (or a
+parse error), and sends an error for a line of `MAX_RESPONSE_LINE_LENGTH`
+bytes or more and skips it. A final line with no newline is handled as
+[Helper exit during an action](#helper-exit-during-an-action) describes.
+
 The reader thread performs blocking I/O on the anonymous pipe. The async code
 receives from the channel with `.recv().await`, which yields to the tokio
-runtime between responses. This allows `drive_action`'s `select!` loop to
+runtime when the channel is empty or the task's cooperative budget is spent.
+`run_via_helper` also takes the responses already queued without waiting,
+before it writes a timeout or token cancel (see [Timeout](#timeout)). This allows `drive_action`'s `select!` loop to
 interleave message processing naturally.
 
-Windows uses the identical pattern (`WindowsAsyncHelperReader`) over its
+Windows uses the same thread body (`WindowsAsyncHelperReader`) over its
 anonymous pipe, preserving the same security model as `std::process::Stdio::piped()`.
 
 ### Async `run_via_helper`
@@ -557,9 +796,21 @@ async fn run_via_helper(
     filter: &mut ActionFilter,
     session_id: &str,
     message_tx: UnboundedSender<ActionMessage>,
-    cancel_writer: Option<&File>,
+    run_gate: Option<&HelperRunGate>,
+    cancel_token: &CancellationToken,
 ) -> Result<SubprocessResult, SessionError> {
-    helper.send_command(&cmd)?;
+    // Run, then any cancel held for it (see "Cancel before Run").
+    match run_gate {
+        Some(gate) => gate.start_run(
+            helper,
+            |h| h.send_command(&cmd),
+            // send_cancel_command(h, &config.cancel_method, limit, ..):
+            // helper_cancel_line(None, ..) sent with h.send_command; a
+            // failure is logged, not returned.
+            |h, limit| { /* ... */ Ok(()) },
+        )?,
+        None => helper.send_command(&cmd)?,
+    }
 
     let timeout_fut = match config.timeout {
         Some(d) => tokio::time::sleep(d).boxed(),
@@ -569,11 +820,28 @@ async fn run_via_helper(
 
     loop {
         tokio::select! {
-            resp = helper.async_reader().next_response() => {
-                // process pid/out/exited/error, feed through ActionFilter
+            // Cancel and timeout before the responses (see "Timeout").
+            biased;
+            // The reader future is dropped before a branch body runs, so
+            // these bodies can call send_command on the helper.
+            _ = cancel_token.cancelled(), if !token_seen => {
+                // bare external token cancel, unless the watch channel
+                // already fired: responses.handle_queued(..) (see
+                // "Timeout"), returning if they end the action, else
+                // send_cancel_command(helper, ..)
             }
-            _ = &mut timeout_fut, if !timed_out => {
-                // write cancel to helper via cancel_writer
+            _ = &mut timeout_fut, if !timed_out && !cancel_delivered => {
+                // responses.handle_queued(..), returning if they end the
+                // action, else send_cancel_command(helper, ..)
+            }
+            resp = helper.async_reader().next_response() => {
+                // responses.handle(resp, ..):
+                // process pid/out/exited/error, feed through ActionFilter;
+                // classify Timeout if the timeout fired, else Canceled when
+                // the watch channel fired, the token is cancelled, OR a
+                // cancel held before Run was written. Closed stdout (None)
+                // is classified the same way, with no exit code, and is a
+                // HelperCommunication error only when neither happened.
             }
         }
     }
@@ -639,11 +907,16 @@ Additional token-focused tests added in `helper/tests/test_helper_protocol.rs`:
 ## Resolved Decisions
 
 - **stderr**: Merged into stdout via `dup2(1, 2)` in `pre_exec`
-- **Helper crash**: Fail the session (no restart)
+- **Helper crash**: No restart. The action the helper was running fails with
+  `HelperCommunication`, unless its timeout fired or a cancel was requested
+  for it, in which case it ends `Timeout` or `Canceled` (see
+  [Helper exit during an action](#helper-exit-during-an-action))
 - **Signal forwarding**: `killpg` on child process group, matching non-cross-user path
 - **Environment**: Job-user login env from `sudo -i` + per-action overrides
 - **Stdin sharing**: Single `BufReader` shared between main loop and runner (critical for cancel)
 - **Cancel mechanism**: Dup'd stdin fd on Session, writable from any thread
+  and shared with every cancel handle; `run_via_helper` writes its own
+  cancels through the helper's stdin
 - **Authentication**: Random 128-bit per-helper token rendered as 22 ASCII
   characters from a 64-char URL-safe alphabet (direct `byte & 0x3F` draw,
   no rejection sampling, no encoder dependency); passed once via
@@ -678,8 +951,19 @@ openjd-sessions/
 
 ### build.rs
 
-Compiles the helper as a standalone binary via `cargo build --release`,
-targeting `$OUT_DIR/helper_build` with `--target $TARGET` for cross-compilation.
+Compiles the helper as a standalone binary via `cargo build --release`, with
+`$OUT_DIR/h` as its target directory and `--target $TARGET`, except for a
+Windows build whose `$TARGET` is the host, which leaves `--target` out. The
+nested tree is inside the caller's, and on Windows its paths must stay under
+the 260-character `MAX_PATH`, or `link.exe` fails with `LNK1104`. The short
+directory name, and the missing target triple in every path of a host Windows
+build, keep them there. Other builds keep
+`--target`. With it, the caller's rustflags reach only the helper and not its build
+scripts and proc macros (a Linux `-C target-feature=+crt-static` cannot build a
+proc macro). Without `--target`, Cargo writes the binary to `release/`, or to
+`$TARGET/release/` when a `build.target` in the Cargo configuration is the
+host, so `build.rs` removes both before the build and takes the one the build
+wrote. It removes an inherited `CARGO_BUILD_TARGET` for that build.
 On non-unix targets, writes an empty placeholder so `include_bytes!` doesn't fail.
 
 ### Binary size

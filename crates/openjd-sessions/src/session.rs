@@ -45,8 +45,12 @@ use crate::action_status::ActionStatus;
 use crate::cross_user_helper::run_via_helper;
 use crate::embedded_files::{EmbeddedFiles, EmbeddedFilesScope};
 
-/// Default notify period (in seconds) for `NOTIFY_THEN_TERMINATE` cancel when
-/// no explicit time_limit is provided. Matches the OpenJD spec default.
+/// Notify period (in seconds) of the cross-user helper cancel command that
+/// [`Session::cancel_action`] or [`SessionCancelHandle::cancel`] sends after
+/// the helper has the action's Run command, when the action's cancel method
+/// failed to resolve and no `time_limit` is given. A cancel before Run uses
+/// the runner's resolved method instead. An action's own default grace comes from its
+/// runner (120 s for `onRun`, 30 s for environment actions), not from this.
 pub const DEFAULT_CANCEL_NOTIFY_PERIOD_SECS: u64 = 5;
 
 /// Maximum characters in a resolved environment variable value (Template
@@ -96,6 +100,21 @@ impl std::fmt::Display for SessionState {
             SessionState::Ended => write!(f, "ENDED"),
         }
     }
+}
+
+/// The lifecycle state a [`Session`] stores. It is [`SessionState`] without
+/// `ReadyEnding`.
+///
+/// Ending-only mode is stored only in `Session::ending_only`, the one source
+/// of truth for it (spec § Brittle Sessions). `ReadyEnding` is derived from
+/// `Ready` plus the flag in [`Session::state`]. Leaving the variant out of
+/// the stored type means no write can store it, so the two can't disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredState {
+    Ready,
+    Running,
+    Canceling,
+    Ended,
 }
 
 /// Identifier for an environment within a session.
@@ -187,6 +206,29 @@ fn format_exit_code(code: Option<i32>) -> String {
     }
 }
 
+/// Log a temporary directory that `Session::cleanup` could not delete. Cleanup
+/// continues, so without this the directory is left on disk with no trace.
+fn log_cleanup_failure(session_id: &str, path: &Path, err: &SessionError) {
+    crate::tempdir::emit_cleanup_log(Some(session_id), &cleanup_failure_log(path, err));
+}
+
+/// The error line for a directory `Session::cleanup` gave up on.
+fn cleanup_failure_log(path: &Path, err: &SessionError) -> crate::tempdir::CleanupLog {
+    let reason = match err {
+        SessionError::TempDir { source, .. } => crate::tempdir::os_error_text(source),
+        other => other.to_string(),
+    };
+    crate::tempdir::CleanupLog {
+        level: log::Level::Error,
+        content: LogContent::EXCEPTION_INFO | LogContent::FILE_PATH,
+        message: format!(
+            "Files within temporary directory {} could not be deleted: {}",
+            path.display(),
+            reason
+        ),
+    }
+}
+
 /// Normalize an environment variable name for the current platform.
 /// On Windows, env vars are case-insensitive, so we uppercase all keys
 /// to avoid undefined behavior from mixed-case duplicates in the Win32 API.
@@ -251,13 +293,19 @@ struct CancelShared {
     token: Option<CancellationToken>,
     /// Channel to send cancel requests (with optional time limit) to the subprocess.
     request_tx: Option<tokio::sync::watch::Sender<Option<Duration>>>,
-    /// The running action's declared NOTIFY_THEN_TERMINATE grace period,
-    /// recorded once the effective action is known so helper-pipe cancel
-    /// delivery can cap the notify period at it — mirroring the same-user
-    /// path, where the runner computes `time_limit.min(terminate_delay)`
-    /// (see `subprocess.rs`). `None` when the action does not declare
-    /// notifyThenTerminate cancelation.
-    terminate_delay: Option<Duration>,
+    /// The running action's cancel method, resolved by
+    /// [`crate::runner::cancel_method_for_action`] and recorded once the
+    /// effective action is known, so a helper-pipe cancel command follows
+    /// the method the same-user path applies (see `subprocess.rs`). It is
+    /// resolved against the action's symbol table before the script's `let`
+    /// bindings, while the runner resolves after them; the two agree for
+    /// any cancelation a template can declare (template scope only).
+    /// `None` until it is recorded, or when resolution failed.
+    cancel_method: Option<crate::runner::CancelMethod>,
+    /// The current action's gate, which holds a helper-pipe cancel until
+    /// the helper's Run command is written. See
+    /// [`crate::cross_user_helper::HelperRunGate`]. `None` with no action.
+    run_gate: Option<Arc<crate::cross_user_helper::HelperRunGate>>,
     /// When true, a Canceled action result is reported as Failed.
     mark_failed: bool,
 }
@@ -268,18 +316,32 @@ struct CancelFields {
     shared: Arc<StdMutex<CancelShared>>,
     /// External cancellation token from the caller; action tokens are children of this.
     parent_token: Option<CancellationToken>,
+    /// Whether actions run through a cross-user helper, so a helper-pipe
+    /// cancel goes through each action's
+    /// [`crate::cross_user_helper::HelperRunGate`]. Without a helper (a
+    /// same-user session, or a test that injects the cancel pipe) the
+    /// command is written at once.
+    helper_routed: bool,
+    /// Test-only hook given to each action's
+    /// [`crate::cross_user_helper::HelperRunGate`].
+    #[cfg(any(test, feature = "test-utils"))]
+    before_helper_run_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl CancelFields {
-    fn new(parent_token: Option<CancellationToken>) -> Self {
+    fn new(parent_token: Option<CancellationToken>, helper_routed: bool) -> Self {
         Self {
             shared: Arc::new(StdMutex::new(CancelShared {
                 token: None,
                 request_tx: None,
-                terminate_delay: None,
+                cancel_method: None,
+                run_gate: None,
                 mark_failed: false,
             })),
             parent_token,
+            helper_routed,
+            #[cfg(any(test, feature = "test-utils"))]
+            before_helper_run_hook: None,
         }
     }
 
@@ -291,33 +353,47 @@ impl CancelFields {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Register a new action. Returns its helper Run gate, which a
+    /// cross-user runner takes with its cancel writer. Cancels go through
+    /// the gate only on a helper-routed session.
     fn set_action(
         &self,
         token: CancellationToken,
         request_tx: tokio::sync::watch::Sender<Option<Duration>>,
-    ) {
+    ) -> Arc<crate::cross_user_helper::HelperRunGate> {
+        #[cfg(any(test, feature = "test-utils"))]
+        let run_gate = Arc::new(
+            crate::cross_user_helper::HelperRunGate::with_before_run_hook(
+                self.before_helper_run_hook.clone(),
+            ),
+        );
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let run_gate = Arc::new(crate::cross_user_helper::HelperRunGate::new());
         let mut shared = self.lock();
         shared.token = Some(token);
         shared.request_tx = Some(request_tx);
-        // The effective action (and hence its declared grace period) is not
-        // known yet at registration time — an RFC 0008 wrap hook may still
+        shared.run_gate = self.helper_routed.then(|| run_gate.clone());
+        // The effective action (and hence its cancel method) is not known
+        // yet at registration time — an RFC 0008 wrap hook may still
         // substitute the action. Cleared here; recorded by
-        // `set_terminate_delay` once the action to run is resolved.
-        shared.terminate_delay = None;
+        // `set_cancel_method` once the action to run is resolved.
+        shared.cancel_method = None;
+        run_gate
     }
 
-    /// Record the effective action's declared NOTIFY_THEN_TERMINATE grace
-    /// period. Called after `set_action`, once any wrap-hook substitution
-    /// has resolved which action will actually run.
-    fn set_terminate_delay(&self, delay: Option<Duration>) {
-        self.lock().terminate_delay = delay;
+    /// Record the effective action's cancel method. Called after
+    /// `set_action`, once any wrap-hook substitution has resolved which
+    /// action will actually run.
+    fn set_cancel_method(&self, method: Option<crate::runner::CancelMethod>) {
+        self.lock().cancel_method = method;
     }
 
     fn reset(&self) {
         let mut shared = self.lock();
         shared.token = None;
         shared.request_tx = None;
-        shared.terminate_delay = None;
+        shared.cancel_method = None;
+        shared.run_gate = None;
         shared.mark_failed = false;
     }
 }
@@ -341,8 +417,9 @@ impl CancelFields {
 /// themselves.
 pub struct SessionCancelHandle {
     shared: Arc<StdMutex<CancelShared>>,
-    /// Dup'd cancel-command pipe to the cross-user helper, when one exists.
-    cancel_writer: Option<std::fs::File>,
+    /// The session's cancel-command pipe to the cross-user helper, when one
+    /// exists, shared with the session.
+    cancel_writer: Option<Arc<std::fs::File>>,
     helper_auth_token: Option<String>,
 }
 
@@ -374,94 +451,112 @@ impl SessionCancelHandle {
             shared.mark_failed = true;
         }
 
-        // Cross-user sessions: also deliver the cancel command to the helper
-        // process over the dup'd pipe, mirroring Session::cancel_action.
-        if let Some(ref writer) = self.cancel_writer {
-            send_helper_cancel_command(
-                writer,
-                self.helper_auth_token.as_deref(),
-                time_limit,
-                shared.terminate_delay,
-            );
-        }
-
+        // The watch value goes first: once the pipe command is written the
+        // helper can kill the process and report its exit, and the run loop
+        // classifies that exit Canceled only if the watch channel has fired
+        // or the token is cancelled.
         if let Some(tx) = &shared.request_tx {
             let _ = tx.send(time_limit);
         }
+
+        // Cross-user sessions: also deliver the cancel command to the helper
+        // process over the session's cancel pipe, which the handle shares,
+        // mirroring Session::cancel_action.
+        deliver_helper_cancel(
+            &shared,
+            self.cancel_writer.as_deref(),
+            self.helper_auth_token.as_deref(),
+            time_limit,
+        );
+
+        // The token goes last: the run loop's token branch skips its own
+        // command when the watch channel has fired.
         token.cancel();
         true
     }
 }
 
-/// Write a tokenized cancel command to the cross-user helper's cancel pipe.
-/// Shared by [`Session::cancel_action`] and [`SessionCancelHandle::cancel`].
-fn send_helper_cancel_command(
+/// Deliver a cancel to the cross-user helper through the current action's
+/// [`crate::cross_user_helper::HelperRunGate`]. Shared by
+/// [`Session::cancel_action`] and [`SessionCancelHandle::cancel`], which
+/// call it with the [`CancelShared`] lock held.
+///
+/// Once the helper's Run command is written, it writes the command now with
+/// [`send_helper_cancel_command`]. Before that, the gate holds the
+/// `time_limit` and `run_via_helper` writes the command right after Run,
+/// from the runner's cancel method, because the Unix helper drops a cancel
+/// when no command is running. A session without a helper (only a test that
+/// injects the pipe writes one) has no gate, and the command is written
+/// now.
+///
+/// With no `writer` (a same-user session) nothing is written. A session
+/// with a helper always has one: it is made at setup, and handles share
+/// it.
+fn deliver_helper_cancel(
+    shared: &CancelShared,
+    writer: Option<&std::fs::File>,
+    auth_token: Option<&str>,
+    time_limit: Option<Duration>,
+) {
+    let write = || {
+        if let Some(writer) = writer {
+            send_helper_cancel_command(
+                writer,
+                auth_token,
+                time_limit,
+                shared.cancel_method.as_ref(),
+            )
+        }
+    };
+    match &shared.run_gate {
+        Some(gate) => gate.deliver_cancel(time_limit, write),
+        None => write(),
+    }
+}
+
+/// Write a tokenized cancel command to the cross-user helper's cancel pipe,
+/// for [`deliver_helper_cancel`].
+///
+/// The command comes from [`crate::cross_user_helper::helper_cancel_line`],
+/// the same builder `run_via_helper` uses for a timeout or a bare token
+/// cancel, from the action's recorded cancel method and the caller's
+/// `time_limit`. So a `Terminate` action gets `TERMINATE`, and a
+/// `NotifyThenTerminate` action gets its declared grace capped at
+/// `time_limit`, as on the same-user path (`subprocess.rs`).
+///
+/// `cancel_method` is `None` when no method was recorded: resolution
+/// failed (a cancel before the method is recorded is also before Run, so
+/// [`deliver_helper_cancel`] holds it instead). The builder then gets a `NotifyThenTerminate`
+/// whose grace is the `time_limit`, or [`DEFAULT_CANCEL_NOTIFY_PERIOD_SECS`]
+/// without one, so a `time_limit` under one second gives `TERMINATE`. The
+/// method isn't known, so there is no same-user answer to match.
+pub(crate) fn send_helper_cancel_command(
     mut writer: &std::fs::File,
     auth_token: Option<&str>,
     time_limit: Option<Duration>,
-    terminate_delay: Option<Duration>,
+    cancel_method: Option<&crate::runner::CancelMethod>,
 ) {
     use std::io::Write;
-    // The effective grace bound is the smaller of the caller's time_limit
-    // and the action's declared notifyThenTerminate period — mirroring the
-    // same-user path, where the runner computes
-    // `time_limit.min(terminate_delay)` (see `subprocess.rs`). Absent a
-    // time_limit, the declared period applies on its own; absent both, the
-    // legacy default is used.
-    let effective_limit = match (time_limit, terminate_delay) {
-        (Some(limit), Some(delay)) => Some(limit.min(delay)),
-        (limit, delay) => limit.or(delay),
-    };
-    let is_terminate = matches!(effective_limit, Some(d) if d.is_zero());
-    let token_field = match auth_token {
-        Some(t) => format!(r#""token":"{t}","#),
-        None => String::new(),
-    };
-    let cmd = if is_terminate {
-        format!(r#"{{{token_field}"cancel":"TERMINATE"}}"#)
-    } else {
-        let notify_period = effective_limit
-            .unwrap_or(Duration::from_secs(DEFAULT_CANCEL_NOTIFY_PERIOD_SECS))
-            .as_secs();
-        format!(
-            r#"{{{token_field}"cancel":"NOTIFY_THEN_TERMINATE","notifyPeriodInSeconds":{notify_period}}}"#
-        )
-    };
-    let _ = writer.write_all(cmd.as_bytes());
-    let _ = writer.write_all(b"\n");
-    let _ = writer.flush();
-}
-
-/// The declared NOTIFY_THEN_TERMINATE grace period of an action, if any.
-///
-/// Derives through [`crate::runner::cancel_method_for_action`] so the value
-/// recorded for helper-pipe cancel delivery is exactly what the runner will
-/// enforce on the same-user path.
-fn declared_terminate_delay(
-    cancelation: &Option<openjd_model::job::CancelationMode>,
-    symtab: &SymbolTable,
-    library: Option<&FunctionLibrary>,
-    limits: &crate::limits::SessionLimits,
-    default_notify_period: Duration,
-) -> Option<Duration> {
-    match crate::runner::cancel_method_for_action(
-        cancelation,
-        symtab,
-        library,
-        limits,
-        default_notify_period,
-    ) {
-        Ok(crate::runner::CancelMethod::NotifyThenTerminate { terminate_delay }) => {
-            Some(terminate_delay)
+    let unknown_method;
+    let method = match cancel_method {
+        Some(method) => method,
+        None => {
+            unknown_method = crate::runner::CancelMethod::NotifyThenTerminate {
+                terminate_delay: time_limit
+                    .unwrap_or(Duration::from_secs(DEFAULT_CANCEL_NOTIFY_PERIOD_SECS)),
+            };
+            &unknown_method
         }
-        Ok(crate::runner::CancelMethod::Terminate) => None,
-        // Resolution failures are surfaced authoritatively by the runner's
-        // own cancel_method_for_action call when the action executes; this
-        // value is only an advisory cap for helper-pipe cancel delivery,
-        // so treat a failure as "no declared grace" rather than duplicating
-        // the error path here.
-        Err(_) => None,
-    }
+    };
+    // One write of the whole line, so it can't interleave with a cancel line
+    // the run loop writes at the same moment (on Unix a write under
+    // PIPE_BUF is atomic; both are).
+    let line = format!(
+        "{}\n",
+        crate::cross_user_helper::helper_cancel_line(auth_token, method, time_limit)
+    );
+    let _ = writer.write_all(line.as_bytes());
+    let _ = writer.flush();
 }
 
 /// Cross-user execution state.
@@ -473,12 +568,20 @@ struct CrossUserFields {
     helper: Option<CrossUserHelper>,
     #[cfg(windows)]
     helper: Option<CrossUserHelperWin>,
-    cancel_writer: Option<std::fs::File>,
+    /// The session's write end of the helper's stdin, a dup made when the
+    /// helper is spawned. `cancel_action` and every [`SessionCancelHandle`]
+    /// write cancel commands through it while the helper itself is owned
+    /// by a runner. Handles share this one `File` rather than each holding
+    /// a dup, so getting a handle can't fail.
+    cancel_writer: Option<Arc<std::fs::File>>,
     /// Shared auth token for the helper process. `Some` whenever `helper` is
     /// `Some`; `None` for same-user sessions. Kept separate from the helper
     /// struct because the cancel path needs to access it even when the
     /// helper has been moved into a runner.
     helper_auth_token: Option<String>,
+    /// Test-only: make every later dup of the cancel pipe fail.
+    #[cfg(any(test, feature = "test-utils"))]
+    fail_cancel_pipe_dup_for_test: bool,
 }
 
 /// Build the session's function library from the session's
@@ -506,7 +609,12 @@ fn derive_library(
 )]
 pub struct Session {
     session_id: String,
-    state: SessionState,
+    /// The stored lifecycle state. Read it through [`Session::state`], which
+    /// derives `ReadyEnding` from `ending_only`.
+    state: StoredState,
+    /// Whether the session is ending-only. The only record of ending-only
+    /// mode: it persists through `Running` and `Canceling`, and
+    /// [`Session::state`] reports `Ready` with it set as `ReadyEnding`.
     ending_only: bool,
     working_directory: PathBuf,
     files_directory: PathBuf,
@@ -564,7 +672,7 @@ impl Session {
         let files_directory = working_directory.join("embedded_files");
         Self {
             session_id: String::new(),
-            state: SessionState::Ready,
+            state: StoredState::Ready,
             ending_only: false,
             working_directory,
             files_directory,
@@ -582,13 +690,15 @@ impl Session {
             path_mapper: Arc::new(PathMapper::default()),
             job_parameter_values: HashMap::new(),
             action: ActionStatusFields::new(),
-            cancel: CancelFields::new(None),
+            cancel: CancelFields::new(None, false),
             cross_user: CrossUserFields {
                 user: None,
                 helpers_dir: None,
                 helper: None,
                 cancel_writer: None,
                 helper_auth_token: None,
+                #[cfg(any(test, feature = "test-utils"))]
+                fail_cancel_pipe_dup_for_test: false,
             },
             callback: None,
             redacted_values: HashSet::new(),
@@ -603,7 +713,27 @@ impl Session {
     /// can observe what `cancel_action` writes.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_cancel_writer_for_test(&mut self, writer: std::fs::File) {
-        self.cross_user.cancel_writer = Some(writer);
+        self.cross_user.cancel_writer = Some(Arc::new(writer));
+    }
+
+    /// Test-only: set a hook that each action calls on the session thread
+    /// after it is registered for cancellation and right before its Run
+    /// command is written to the cross-user helper. A test can cancel from
+    /// the hook to land a cancel in that window deterministically. Applies
+    /// to actions registered after the call; same-user actions never call
+    /// it.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_before_helper_run_hook_for_test(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.cancel.before_helper_run_hook = Some(hook);
+    }
+
+    /// Test-only: make every later dup of the cross-user cancel pipe fail,
+    /// as if the process were out of file descriptors.
+    /// [`clone_cancel_writer`](Self::clone_cancel_writer) then returns
+    /// `None`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fail_cancel_pipe_dup_for_test(&mut self) {
+        self.cross_user.fail_cancel_pipe_dup_for_test = true;
     }
 
     /// Test-only: override the session's caller-policy limits (caps and
@@ -623,9 +753,26 @@ impl Session {
 
     /// Test-only: force the session state (typically to `Running`) so `cancel_action`
     /// will proceed without needing a full action run.
+    ///
+    /// It never clears ending-only mode. `ReadyEnding` stores `Ready` and
+    /// turns ending-only mode on. `Ready`, `Running`, `Canceling` and `Ended`
+    /// store that state and leave ending-only mode as it was, so on an
+    /// ending-only session `set_state_for_test(Ready)` makes
+    /// [`state`](Self::state) report `ReadyEnding`. As for every caller, the
+    /// only way back to `Ready` is
+    /// [`clear_ending_only`](Self::clear_ending_only).
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_state_for_test(&mut self, state: SessionState) {
-        self.state = state;
+        self.state = match state {
+            SessionState::ReadyEnding => {
+                self.ending_only = true;
+                StoredState::Ready
+            }
+            SessionState::Ready => StoredState::Ready,
+            SessionState::Running => StoredState::Running,
+            SessionState::Canceling => StoredState::Canceling,
+            SessionState::Ended => StoredState::Ended,
+        };
     }
 
     /// Test-only: inject job parameter values for unit-testing `build_symbol_table`.
@@ -796,7 +943,7 @@ impl Session {
 
         Ok(Self {
             session_id: config.session_id,
-            state: SessionState::Ready,
+            state: StoredState::Ready,
             ending_only: false,
             working_directory,
             files_directory,
@@ -814,13 +961,15 @@ impl Session {
             path_mapper,
             job_parameter_values: config.job_parameter_values,
             action: ActionStatusFields::new(),
-            cancel: CancelFields::new(config.cancel_token),
+            cancel: CancelFields::new(config.cancel_token, helper.is_some()),
             cross_user: CrossUserFields {
                 user: config.user,
                 helpers_dir,
                 helper,
-                cancel_writer,
+                cancel_writer: cancel_writer.map(Arc::new),
                 helper_auth_token,
+                #[cfg(any(test, feature = "test-utils"))]
+                fail_cancel_pipe_dup_for_test: false,
             },
             callback: config.callback,
             redacted_values: HashSet::new(),
@@ -946,12 +1095,20 @@ impl Session {
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
-    #[allow(
-        missing_docs,
-        reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
-    )]
+    /// The session's lifecycle state.
+    ///
+    /// `ReadyEnding` is derived: it is the stored `Ready` state while the
+    /// session is ending-only (spec § Brittle Sessions). Every state check
+    /// in this type goes through here, so ending-only mode has one source of
+    /// truth.
     pub fn state(&self) -> SessionState {
-        self.state
+        match self.state {
+            StoredState::Ready if self.ending_only => SessionState::ReadyEnding,
+            StoredState::Ready => SessionState::Ready,
+            StoredState::Running => SessionState::Running,
+            StoredState::Canceling => SessionState::Canceling,
+            StoredState::Ended => SessionState::Ended,
+        }
     }
     /// The session working directory.
     ///
@@ -976,10 +1133,19 @@ impl Session {
         &self.environments_entered
     }
 
-    /// Clone the cancel_writer file handle, if one exists.
-    /// Used by Python bindings to send cancel commands when the session is
-    /// taken by a background thread.
+    /// Clone the cancel_writer file handle (a new dup of the cross-user
+    /// helper's stdin), if one exists. `None` if there is none or the dup
+    /// fails. The session's own cancel paths don't use it:
+    /// [`Session::cancel_handle`] shares the session's pipe instead, so it
+    /// can't fail. A caller that writes to the clone directly bypasses the
+    /// session's cancel command builder, and the ordering against the
+    /// action's Run command: the Unix helper drops a cancel written before
+    /// Run. Prefer [`Session::cancel_handle`].
     pub fn clone_cancel_writer(&self) -> Option<std::fs::File> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.cross_user.fail_cancel_pipe_dup_for_test {
+            return None;
+        }
         self.cross_user
             .cancel_writer
             .as_ref()
@@ -1028,24 +1194,35 @@ impl Session {
         }
     }
 
-    /// Cancel the currently running async action.
+    /// Cancel the currently running async action, with the action's own
+    /// cancel method on same-user and cross-user sessions alike.
+    ///
+    /// A `TERMINATE` action (including one that declares no cancelation)
+    /// is killed at once, whatever `time_limit` is. A `NOTIFY_THEN_TERMINATE`
+    /// action is notified and killed after its declared grace, capped at
+    /// `time_limit`; `Some(Duration::ZERO)` kills it at once. On a
+    /// cross-user session the grace is sent to the helper in whole seconds,
+    /// truncated, so a grace under one second kills at once without the
+    /// notify signal. `mark_action_failed` reports the canceled action as
+    /// Failed.
     pub fn cancel_action(
         &mut self,
         time_limit: Option<Duration>,
         mark_action_failed: bool,
     ) -> Result<(), SessionError> {
-        if self.state != SessionState::Running {
+        if self.state() != SessionState::Running {
             return Err(SessionError::InvalidState {
                 expected: vec![SessionState::Running],
-                current: self.state,
+                current: self.state(),
             });
         }
-        self.state = SessionState::Canceling;
+        self.state = StoredState::Canceling;
         if mark_action_failed {
             self.cancel.lock().mark_failed = true;
         }
 
-        // Send cancel to the helper process via the dup'd stdin fd.
+        // Send cancel to the helper process via the session's cancel pipe
+        // (the dup of the helper's stdin made at setup).
         //
         // Same-user sessions have no helper, so cancel_writer is None — in
         // those sessions there's nothing to write. When a cancel_writer is
@@ -1053,22 +1230,22 @@ impl Session {
         // via `set_cancel_writer_for_test`), the test is responsible for
         // asserting whatever framing it expects; we still write a valid
         // tokenized command if we have a token.
-        if let Some(ref writer) = self.cross_user.cancel_writer {
-            send_helper_cancel_command(
-                writer,
+        //
+        // The order is the handle's (`SessionCancelHandle::cancel`): the
+        // watch value, then the helper command, then the token.
+        let token = {
+            let shared = self.cancel.lock();
+            if let Some(tx) = &shared.request_tx {
+                let _ = tx.send(time_limit);
+            }
+            deliver_helper_cancel(
+                &shared,
+                self.cross_user.cancel_writer.as_deref(),
                 self.cross_user.helper_auth_token.as_deref(),
                 time_limit,
-                self.cancel.lock().terminate_delay,
             );
-        }
-
-        let (token, request_tx) = {
-            let shared = self.cancel.lock();
-            (shared.token.clone(), shared.request_tx.clone())
+            shared.token.clone()
         };
-        if let Some(tx) = request_tx {
-            let _ = tx.send(time_limit);
-        }
         if let Some(token) = token {
             token.cancel();
         }
@@ -1079,36 +1256,97 @@ impl Session {
     /// from another thread, e.g. while the `Session` value is owned by the
     /// thread driving the action. See [`SessionCancelHandle`].
     pub fn cancel_handle(&self) -> SessionCancelHandle {
-        let cancel_writer = self.clone_cancel_writer();
-        if self.cross_user.cancel_writer.is_some() && cancel_writer.is_none() {
-            // try_clone failed: the handle will still cancel same-user
-            // subprocesses via the token, but helper-routed processes
-            // would not receive the pipe command. Surface it rather than
-            // failing silently at cancel time.
-            session_log!(
-                warn,
-                &self.session_id,
-                LogContent::PROCESS_CONTROL,
-                "Failed to duplicate the cross-user cancel pipe for a cancel \
-                 handle; cancels via this handle will not reach helper-run \
-                 processes"
-            );
-        }
         SessionCancelHandle {
             shared: self.cancel.shared.clone(),
-            cancel_writer,
+            cancel_writer: self.cross_user.cancel_writer.clone(),
             helper_auth_token: self.cross_user.helper_auth_token.clone(),
         }
     }
 
-    /// Record a failure that occurred while setting up an action that has
-    /// already been reported as Running (e.g. wrap-symbol seeding or path
-    /// mapping materialization failing before the subprocess dispatch).
+    /// Take the session out of ending-only mode, moving it from
+    /// `ReadyEnding` back to `Ready` so that it accepts `run_task`,
+    /// `enter_environment` and `run_subprocess` again (spec § Brittle
+    /// Sessions).
+    ///
+    /// **Use with care.** By default a session is brittle: once an action
+    /// ends `Failed`, `Canceled` or `Timeout`, or `exit_environment` is
+    /// called with `keep_session_running = false`, the session only allows
+    /// exiting the environments it entered and `cleanup()`. This method is
+    /// for callers that deliberately want to keep running work after that.
+    /// The caller takes responsibility for the session's state: a failed or
+    /// canceled action can leave its work half done, and the session
+    /// neither checks nor undoes any of it.
+    ///
+    /// This is the only way from `ReadyEnding` back to `Ready`.
+    /// `exit_environment(.., keep_session_running = true, ..)` never does
+    /// it. The method clears ending-only mode whatever set it. It runs no
+    /// action and changes nothing else: the entered environments, the last
+    /// action's status and the environment variables stay as they were.
+    ///
+    /// It refuses, and leaves the session unchanged, when the session-wide
+    /// [`SessionConfig::cancel_token`] exists and has been canceled. That
+    /// cancellation is permanent — a tokio token can't be reset — so every
+    /// later action would end `Canceled` and make the session ending-only
+    /// again; the method won't return the session to `Ready` under a
+    /// cancellation it can't undo. Per-action cancels
+    /// ([`cancel_action`](Self::cancel_action) and
+    /// [`SessionCancelHandle`]) don't block it: only the session-wide token
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::InvalidState`] if the session isn't
+    /// `ReadyEnding`, or [`SessionError::SessionCanceled`] if the
+    /// session-wide [`SessionConfig::cancel_token`] has been canceled.
+    pub fn clear_ending_only(&mut self) -> Result<(), SessionError> {
+        if self.state() != SessionState::ReadyEnding {
+            return Err(SessionError::InvalidState {
+                expected: vec![SessionState::ReadyEnding],
+                current: self.state(),
+            });
+        }
+        if let Some(token) = &self.cancel.parent_token {
+            if token.is_cancelled() {
+                return Err(SessionError::SessionCanceled);
+            }
+        }
+        // The stored state is already `Ready`: clearing the flag is all
+        // that takes the session from `ReadyEnding` to `Ready`.
+        self.ending_only = false;
+        Ok(())
+    }
+
+    /// Leave `Running`/`Canceling` once an action has reached the terminal
+    /// state `final_state` (spec § Brittle Sessions).
+    ///
+    /// A `Failed`, `Canceled` or `Timeout` action makes the session
+    /// ending-only until the caller calls
+    /// [`clear_ending_only`](Self::clear_ending_only). The stored state goes
+    /// back to `Ready` either way. `ending_only` is the only record of
+    /// ending-only mode, and [`state`](Self::state) derives `ReadyEnding`
+    /// from it, so `Ready` is reported only while the session isn't
+    /// ending-only. Every path that ends an action goes through here, which
+    /// is what lets the `state() == Ready` checks in `run_task`,
+    /// `enter_environment` and `run_subprocess` enforce the contract on
+    /// their own.
+    fn settle_after_action(&mut self, final_state: ActionState) {
+        if final_state != ActionState::Success {
+            self.ending_only = true;
+        }
+        self.state = StoredState::Ready;
+    }
+
+    /// Record a failure that occurred after a call was accepted but before
+    /// its action's subprocess started (e.g. the symbol table failing to
+    /// build, wrap-symbol seeding or path mapping materialization failing
+    /// before the subprocess dispatch). Such a failure fails the action,
+    /// as in the Python runtime (spec § Failures before an action starts).
     ///
     /// Without this, an early `?` return would leave the session state
-    /// permanently `Running` with no terminal `ActionStatus` — callers
-    /// polling for completion (notably the Python bindings) would hang, and
-    /// nothing about the failure would appear in the session log.
+    /// `Running` with no terminal `ActionStatus` — callers polling for
+    /// completion (notably the Python bindings) would hang — or leave it
+    /// `Ready` with the previous action's status, and nothing about the
+    /// failure would appear in the session log.
     ///
     /// Marks the action Failed with the error message, resets cancellation
     /// state, drops out of Running, logs the failure, and notifies the
@@ -1125,13 +1363,29 @@ impl Session {
         self.action.ended_at = Some(std::time::SystemTime::now());
         self.action.exit_code = None;
         self.cancel.reset();
-        self.state = SessionState::ReadyEnding;
+        self.settle_after_action(ActionState::Failed);
         self.notify_callback();
         e
     }
 
+    /// [`fail_action_setup`](Self::fail_action_setup) for a failure before
+    /// the action was reported as `Running`: starts a new action status (so
+    /// the previous action's doesn't linger) and logs the call's section
+    /// `banner` first, so the failure appears under it in the session log.
+    fn fail_action_before_start(&mut self, banner: &str, e: SessionError) -> SessionError {
+        self.action.reset();
+        log_section_banner(&self.session_id, banner);
+        self.fail_action_setup(e)
+    }
+
     /// Clean up the session. Deletes working directory if not retained.
     pub fn cleanup(&mut self) {
+        self.cleanup_with_delays(crate::tempdir::CLEANUP_RETRY_DELAYS);
+    }
+
+    /// [`Self::cleanup`], retrying a failed removal after each of `delays`, so
+    /// tests can shorten them.
+    fn cleanup_with_delays(&mut self, delays: &[Duration]) {
         if self.cleanup_called {
             return;
         }
@@ -1184,27 +1438,58 @@ impl Session {
                 }
             }
 
-            // If we own TempDirs, clean them up; otherwise fall back to remove_dir_all
-            if let Some(ref mut files_dir) = self._files_dir {
-                let _ = files_dir.cleanup();
-            }
+            // `_working_dir` and `_files_dir` are set together (both `Some` for
+            // a real session, both `None` only in unit tests), so the files
+            // directory is cleaned as part of the working directory it lives
+            // in. Removing it separately first would wait out the retries twice
+            // when it is the one holding a locked file.
             if let Some(ref mut working_dir) = self._working_dir {
-                let _ = working_dir.cleanup();
+                if let Some(ref mut files_dir) = self._files_dir {
+                    files_dir.mark_cleaned_up();
+                }
+                if let Err(e) = working_dir.cleanup_with_delays(Some(&self.session_id), delays) {
+                    log_cleanup_failure(&self.session_id, working_dir.path(), &e);
+                }
             } else {
+                // No owned TempDirs: the test constructor. Best-effort removal.
                 let _ = std::fs::remove_dir_all(&self.working_directory);
             }
         }
-        self.state = SessionState::Ended;
+        self.state = StoredState::Ended;
     }
 
     /// Enter an environment asynchronously (non-blocking).
     /// Returns the environment identifier on success.
     ///
     /// `resolved_symtab` is optional, and supplying it here is equivalent to
-    /// setting [`Environment::resolved_symtab`]: the argument is folded onto the
-    /// stored environment, so readers that run after this call returns — notably
-    /// the RFC 0008 wrap hooks — see it either way. If both are supplied, the
-    /// argument wins.
+    /// setting [`Environment::resolved_symtab`]. The environment's `variables`,
+    /// script `let` bindings and actions resolve against the argument when it
+    /// is given, and against `env.resolved_symtab` otherwise; with neither, the
+    /// session builds the table from its job parameter values. If both are
+    /// supplied, the argument wins. The table used is folded onto the stored
+    /// environment, so readers that run after this call returns, such as
+    /// [`exit_environment`](Self::exit_environment) and the RFC 0008 wrap
+    /// hooks, see the same table either way.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::InvalidState`] if the session isn't `Ready`,
+    /// [`SessionError::DuplicateEnvironment`] if `identifier` is already
+    /// entered, or [`SessionError::MultipleWrapEnvironments`] under the RFC
+    /// 0008 single-layer rule. These change nothing.
+    ///
+    /// Any other error fails the action and makes the session ending-only;
+    /// the environment stays entered, so the caller must still exit it (it
+    /// is the last entry of
+    /// [`environments_entered`](Self::environments_entered)). For a failure
+    /// before the `onEnter` subprocess starts — an undeserializable
+    /// `resolved_symtab`, a `variables` value that can't be resolved, a path
+    /// mapping or wrap-hook setup error — the action status is `Failed` with
+    /// the error's message, as in the Python runtime; this is the only kind
+    /// of failure possible when the environment has no `onEnter`. If the
+    /// `onEnter` runs and ends non-`Success`, the error is
+    /// [`SessionError::EnvironmentScriptFailed`] and the action status is
+    /// that terminal state (`Failed`, `Canceled` or `Timeout`).
     pub async fn enter_environment(
         &mut self,
         env: &Environment,
@@ -1219,6 +1504,10 @@ impl Session {
     }
 
     /// Enter an environment, returning both the identifier and the stdout from the onEnter script.
+    ///
+    /// # Errors
+    ///
+    /// As for [`enter_environment`](Self::enter_environment).
     pub async fn enter_environment_with_output(
         &mut self,
         env: &Environment,
@@ -1226,11 +1515,16 @@ impl Session {
         identifier: Option<&str>,
         os_env_vars: Option<&HashMap<String, String>>,
     ) -> Result<(String, String), SessionError> {
-        if self.state != SessionState::Ready {
+        if self.state() != SessionState::Ready {
             return Err(SessionError::InvalidState {
                 expected: vec![SessionState::Ready],
-                current: self.state,
+                current: self.state(),
             });
+        }
+        if let Some(id) = identifier {
+            if self.environments.contains_key(id) {
+                return Err(SessionError::DuplicateEnvironment { id: id.to_string() });
+            }
         }
 
         // RFC 0008 single-layer rule: at most one environment in the session
@@ -1254,15 +1548,8 @@ impl Session {
             }
         }
 
-        let symtab = self.build_symbol_table(None, resolved_symtab)?;
-
         let identifier = match identifier {
-            Some(id) => {
-                if self.environments.contains_key(id) {
-                    return Err(SessionError::DuplicateEnvironment { id: id.to_string() });
-                }
-                id.to_string()
-            }
+            Some(id) => id.to_string(),
             None => format!("{}:{}", self.session_id, uuid::Uuid::new_v4().simple()),
         };
         // A caller may supply an environment's resolved symbol table either on
@@ -1282,58 +1569,32 @@ impl Session {
         self.created_env_vars
             .insert(identifier.clone(), HashMap::new());
 
-        // Set static variables
-        if let Some(vars) = &env.variables {
-            for (key, fmt_str) in vars {
-                // Required string values (§4.4.2): a single whole-field
-                // expression resolves with target type `string`
-                // (Expression Language §1.3.2), so `null` and list values
-                // are errors rather than display renderings.
-                let value = fmt_str
-                    .resolve_with(
-                        &symtab,
-                        &crate::limits::fs_options(self.lib(), &self.limits)
-                            .with_target_type(&openjd_expr::ExprType::STRING),
-                    )
-                    .map(|v| match v {
-                        openjd_expr::ExprValue::String(s) => s,
-                        other => other.to_display_string(),
-                    })
-                    .map_err(|e| SessionError::FormatString {
-                        context: format!("env var '{key}'"),
-                        reason: e.to_string(),
-                    })?;
-                // A NUL in the resolved value would poison every subsequent
-                // Command::spawn in the session. Reject it here so the
-                // environment entry fails cleanly rather than bricking later
-                // actions — including the environment's own onExit teardown.
-                if value.contains('\0') {
-                    return Err(SessionError::FormatString {
-                        context: format!("env var '{key}'"),
-                        reason: "resolved value contains a NUL byte, which cannot be represented in a process environment.".to_string(),
-                    });
-                }
-                // Template Schemas §4.4.2: at most 2048 characters. This is
-                // the enforcement stage — template validation only catches
-                // statically knowable violations (an interpolation of an
-                // unresolved symbol contributes 0 to its lower bound), so a
-                // value that only becomes long here must be rejected here.
-                // Kept in sync with the model's
-                // EffectiveLimits::max_env_var_value_len.
-                let char_count = value.chars().count();
-                if char_count > ENV_VAR_VALUE_MAX_LEN {
-                    return Err(SessionError::FormatString {
-                        context: format!("env var '{key}'"),
-                        reason: format!(
-                            "resolved value is {char_count} characters, exceeding the maximum of {ENV_VAR_VALUE_MAX_LEN}."
-                        ),
-                    });
-                }
-                let norm_key = normalize_env_key(key);
-                self.env_vars.insert(norm_key.clone(), value.clone());
-                if let Some(changes) = self.created_env_vars.get_mut(&identifier) {
-                    changes.insert(norm_key, Some(value));
-                }
+        // From here on the call has been accepted and the environment is on
+        // the stack, so a failure fails the action (spec § Enter): the
+        // caller learns of it from the error and the action status, and
+        // exits the environment as usual.
+        let banner = format!("Entering Environment: {}", env.name);
+        // The stored copy's table is the argument when one was given, and
+        // the environment's own `resolved_symtab` otherwise.
+        let stored_symtab = self
+            .environments
+            .get(&identifier)
+            .and_then(|stored| stored.resolved_symtab.as_ref());
+        let symtab = match self.build_symbol_table(None, stored_symtab) {
+            Ok(symtab) => symtab,
+            Err(e) => return Err(self.fail_action_before_start(&banner, e)),
+        };
+
+        // Set static variables. All of them resolve before any is set, so a
+        // failure sets none of them, as in the Python runtime.
+        let variables = match self.resolve_env_variables(env, &symtab) {
+            Ok(variables) => variables,
+            Err(e) => return Err(self.fail_action_before_start(&banner, e)),
+        };
+        for (norm_key, value) in variables {
+            self.env_vars.insert(norm_key.clone(), value.clone());
+            if let Some(changes) = self.created_env_vars.get_mut(&identifier) {
+                changes.insert(norm_key, Some(value));
             }
         }
 
@@ -1344,7 +1605,7 @@ impl Session {
             .is_some()
         {
             self.action.reset();
-            self.state = SessionState::Running;
+            self.state = StoredState::Running;
             self.notify_callback();
 
             log_section_banner(
@@ -1354,7 +1615,7 @@ impl Session {
 
             let cancel_token = self.new_action_cancel_token();
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
-            self.cancel.set_action(cancel_token.clone(), cancel_tx);
+            let run_gate = self.cancel.set_action(cancel_token.clone(), cancel_tx);
 
             let env_vars = self.evaluate_env_vars(os_env_vars);
             let mut action_symtab = symtab.clone();
@@ -1431,20 +1692,23 @@ impl Session {
             }
 
             // The effective action is now resolved (wrap hook or the env's
-            // own onEnter); record its declared cancel grace so helper-pipe
-            // cancel delivery can cap the notify period at it. The default
-            // matches EnvironmentScriptRunner's default_cancel_period.
-            self.cancel.set_terminate_delay(declared_terminate_delay(
-                &wrap_action
-                    .as_ref()
-                    .map(|(_, a)| a)
-                    .unwrap_or(inner_on_enter)
-                    .cancelation,
-                &action_symtab,
-                Some(&lib),
-                &self.limits,
-                Duration::from_secs(30),
-            ));
+            // own onEnter); record its cancel method so a helper-pipe cancel
+            // command follows it. The default matches
+            // EnvironmentScriptRunner's default_cancel_period.
+            self.cancel.set_cancel_method(
+                crate::runner::cancel_method_for_action(
+                    &wrap_action
+                        .as_ref()
+                        .map(|(_, a)| a)
+                        .unwrap_or(inner_on_enter)
+                        .cancelation,
+                    &action_symtab,
+                    Some(&lib),
+                    &self.limits,
+                    Duration::from_secs(30),
+                )
+                .ok(),
+            );
 
             // Box large locals — see run_task for rationale.
             let action_symtab = Box::new(action_symtab);
@@ -1467,18 +1731,7 @@ impl Session {
                 runner = runner.with_helpers_directory(hdir.clone());
             }
             let mut runner = match self.cross_user.helper.take() {
-                Some(h) => {
-                    let r = runner.with_helper(h);
-                    match self
-                        .cross_user
-                        .cancel_writer
-                        .as_ref()
-                        .and_then(|f| f.try_clone().ok())
-                    {
-                        Some(w) => r.with_cancel_writer(w),
-                        None => r,
-                    }
-                }
+                Some(h) => runner.with_helper(h).with_helper_run_gate(run_gate),
                 None => runner,
             };
 
@@ -1540,17 +1793,116 @@ impl Session {
             String::new()
         };
 
-        if self.state == SessionState::Running {
-            self.state = SessionState::Ready;
-        }
         Ok((identifier, output))
+    }
+
+    /// Resolve the values of `env`'s `variables` against `symtab`,
+    /// returning each as a `(normalized name, value)` pair. Nothing is set
+    /// here, so the caller can set all of them or, on an error, none.
+    fn resolve_env_variables(
+        &self,
+        env: &Environment,
+        symtab: &SymbolTable,
+    ) -> Result<Vec<(String, String)>, SessionError> {
+        let Some(vars) = &env.variables else {
+            return Ok(Vec::new());
+        };
+        // Resolve in sorted key order so that, when more than one variable
+        // is invalid, the error reported is deterministic rather than
+        // dependent on `HashMap` iteration order. Nothing observable depends
+        // on the order the valid ones are returned in (they go into a map).
+        let mut entries: Vec<(&String, &openjd_model::FormatString)> = vars.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut resolved = Vec::with_capacity(entries.len());
+        for (key, fmt_str) in entries {
+            // Required string values (§4.4.2): a single whole-field
+            // expression resolves with target type `string`
+            // (Expression Language §1.3.2), so `null` and list values
+            // are errors rather than display renderings.
+            let value = fmt_str
+                .resolve_with(
+                    symtab,
+                    &crate::limits::fs_options(self.lib(), &self.limits)
+                        .with_target_type(&openjd_expr::ExprType::STRING),
+                )
+                .map(|v| match v {
+                    openjd_expr::ExprValue::String(s) => s,
+                    other => other.to_display_string(),
+                })
+                .map_err(|e| SessionError::FormatString {
+                    context: format!("env var '{key}'"),
+                    reason: e.to_string(),
+                })?;
+            // A NUL in the resolved value would poison every subsequent
+            // Command::spawn in the session. Reject it here so the
+            // environment entry fails cleanly rather than bricking later
+            // actions — including the environment's own onExit teardown.
+            if value.contains('\0') {
+                return Err(SessionError::FormatString {
+                    context: format!("env var '{key}'"),
+                    reason: "resolved value contains a NUL byte, which cannot be represented in a process environment.".to_string(),
+                });
+            }
+            // Template Schemas §4.4.2: at most 2048 characters. This is
+            // the enforcement stage — template validation only catches
+            // statically knowable violations (an interpolation of an
+            // unresolved symbol contributes 0 to its lower bound), so a
+            // value that only becomes long here must be rejected here.
+            // Kept in sync with the model's
+            // EffectiveLimits::max_env_var_value_len.
+            let char_count = value.chars().count();
+            if char_count > ENV_VAR_VALUE_MAX_LEN {
+                return Err(SessionError::FormatString {
+                    context: format!("env var '{key}'"),
+                    reason: format!(
+                        "resolved value is {char_count} characters, exceeding the maximum of {ENV_VAR_VALUE_MAX_LEN}."
+                    ),
+                });
+            }
+            resolved.push((normalize_env_key(key), value));
+        }
+        Ok(resolved)
     }
 
     /// Exit an environment asynchronously, identified by its environment identifier.
     ///
     /// Environments must be exited in LIFO order (last entered, first exited).
-    /// The `keep_session_running` parameter controls whether the session transitions
-    /// to `ReadyEnding` after exit — if `false`, the session becomes ending-only.
+    /// If `keep_session_running` is `false`, the session becomes ending-only and
+    /// is `ReadyEnding` after the exit. If it is `true`, the exit itself
+    /// doesn't make the session ending-only, though an `onExit` that ends
+    /// `Failed`, `Canceled` or `Timeout` still does, like any other action.
+    /// It never brings an ending-only session
+    /// back to `Ready`. A session that is already
+    /// ending-only, for example because an action ended `Failed`, `Canceled` or
+    /// `Timeout`, stays `ReadyEnding` until the caller calls
+    /// [`clear_ending_only`](Self::clear_ending_only).
+    ///
+    /// The `onExit` resolves against `resolved_symtab` when it is given, and
+    /// against the table the environment was entered with otherwise (see
+    /// [`enter_environment`](Self::enter_environment)).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::InvalidState`] if the session isn't `Ready` or
+    /// `ReadyEnding`, [`SessionError::UnknownEnvironment`], or
+    /// [`SessionError::LifoViolation`]. These change nothing.
+    ///
+    /// If the symbol table can't be built from `resolved_symtab` (for
+    /// example it can't be deserialized), it is built from the table the
+    /// environment was entered with instead, and the `onExit` runs with it;
+    /// the session log records the exit-time error as a warning, and the
+    /// call succeeds or fails on the `onExit` alone.
+    ///
+    /// Any other error fails the action and makes the session ending-only.
+    /// The environment has already been removed, so the failed exit still
+    /// counts as an exit. For a failure before the `onExit` subprocess
+    /// starts — a symbol table that can't be built from either table, a
+    /// path mapping or wrap-hook setup error — the action status is
+    /// `Failed` with the error's message, and the `onExit` doesn't run;
+    /// this is the only kind possible when there is no `onExit`. If the
+    /// `onExit` runs and ends non-`Success`, the error is
+    /// [`SessionError::EnvironmentScriptFailed`] and the action status is
+    /// that terminal state (`Failed`, `Canceled` or `Timeout`).
     pub async fn exit_environment(
         &mut self,
         identifier: &EnvironmentIdentifier,
@@ -1558,10 +1910,13 @@ impl Session {
         keep_session_running: bool,
         os_env_vars: Option<&HashMap<String, String>>,
     ) -> Result<String, SessionError> {
-        if self.state != SessionState::Ready && self.state != SessionState::ReadyEnding {
+        if !matches!(
+            self.state(),
+            SessionState::Ready | SessionState::ReadyEnding
+        ) {
             return Err(SessionError::InvalidState {
                 expected: vec![SessionState::Ready, SessionState::ReadyEnding],
-                current: self.state,
+                current: self.state(),
             });
         }
 
@@ -1583,8 +1938,6 @@ impl Session {
                 got: identifier.clone(),
             });
         }
-
-        let symtab = self.build_symbol_table(None, resolved_symtab)?;
 
         // Evaluate env vars BEFORE removing from tracking (matching Python)
         // Box to keep off the async state machine — see run_task for rationale.
@@ -1614,6 +1967,52 @@ impl Session {
             self.wrap_env_file_records.remove(identifier);
         }
 
+        // As in the Python runtime, the symbol table is built only once the
+        // environment is off the stack: a failure here fails the action, and
+        // the failed exit still counts as an exit.
+        //
+        // The exit-time input is the `resolved_symtab` argument, or the
+        // table the environment was entered with when there is none. If the
+        // exit-time input can't build the table, build it from the
+        // table the environment was entered with instead, so the onExit
+        // still runs and stops whatever the onEnter started (How Jobs Are
+        // Run: a Session exits every Environment it entered). The stored
+        // table is skipped when it is the same input, which would fail the
+        // same way. Only when neither builds does the exit fail here, with
+        // the exit-time error. The bad exit-time input is logged as a
+        // warning after the banner; the action is the onExit's own.
+        let resolved_symtab = resolved_symtab.or(env.resolved_symtab.as_ref());
+        let built = match self.build_symbol_table(None, resolved_symtab) {
+            Ok(symtab) => Ok((symtab, None)),
+            Err(e) if env.resolved_symtab.as_ref() != resolved_symtab => {
+                match self.build_symbol_table(None, env.resolved_symtab.as_ref()) {
+                    Ok(symtab) => Ok((symtab, Some(e))),
+                    Err(_) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let (symtab, fallback_cause) = match built {
+            Ok(built) => built,
+            Err(e) => {
+                let banner = format!("Exiting Environment: {}", env.name);
+                return Err(self.fail_action_before_start(&banner, e));
+            }
+        };
+        let log_exit_banner = |session_id: &str| {
+            log_section_banner(session_id, &format!("Exiting Environment: {}", env.name));
+            if let Some(e) = &fallback_cause {
+                session_log!(
+                    warn,
+                    session_id,
+                    LogContent::EXCEPTION_INFO,
+                    "The symbol table for exiting environment '{}' could not be built \
+                     ({e}); using the symbol table it was entered with.",
+                    env.name
+                );
+            }
+        };
+
         let output = if env
             .script
             .as_ref()
@@ -1621,17 +2020,14 @@ impl Session {
             .is_some()
         {
             self.action.reset();
-            self.state = SessionState::Running;
+            self.state = StoredState::Running;
             self.notify_callback();
 
-            log_section_banner(
-                &self.session_id,
-                &format!("Exiting Environment: {}", env.name),
-            );
+            log_exit_banner(&self.session_id);
 
             let cancel_token = self.new_action_cancel_token();
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
-            self.cancel.set_action(cancel_token.clone(), cancel_tx);
+            let run_gate = self.cancel.set_action(cancel_token.clone(), cancel_tx);
 
             let mut action_symtab = symtab.clone();
             self.materialize_path_mapping(&mut action_symtab)
@@ -1705,19 +2101,22 @@ impl Session {
                 }
             }
 
-            // See the onEnter path: record the effective action's declared
-            // cancel grace once the wrap decision is made.
-            self.cancel.set_terminate_delay(declared_terminate_delay(
-                &wrap_action
-                    .as_ref()
-                    .map(|(_, a)| a)
-                    .unwrap_or(inner_on_exit)
-                    .cancelation,
-                &action_symtab,
-                Some(&lib),
-                &self.limits,
-                Duration::from_secs(30),
-            ));
+            // See the onEnter path: record the effective action's cancel
+            // method once the wrap decision is made.
+            self.cancel.set_cancel_method(
+                crate::runner::cancel_method_for_action(
+                    &wrap_action
+                        .as_ref()
+                        .map(|(_, a)| a)
+                        .unwrap_or(inner_on_exit)
+                        .cancelation,
+                    &action_symtab,
+                    Some(&lib),
+                    &self.limits,
+                    Duration::from_secs(30),
+                )
+                .ok(),
+            );
 
             // Box large locals — see run_task for rationale.
             let action_symtab = Box::new(action_symtab);
@@ -1739,18 +2138,7 @@ impl Session {
                 runner = runner.with_helpers_directory(hdir.clone());
             }
             let mut runner = match self.cross_user.helper.take() {
-                Some(h) => {
-                    let r = runner.with_helper(h);
-                    match self
-                        .cross_user
-                        .cancel_writer
-                        .as_ref()
-                        .and_then(|f| f.try_clone().ok())
-                    {
-                        Some(w) => r.with_cancel_writer(w),
-                        None => r,
-                    }
-                }
+                Some(h) => runner.with_helper(h).with_helper_run_gate(run_gate),
                 None => runner,
             };
 
@@ -1783,7 +2171,6 @@ impl Session {
             let result = result?;
 
             if result.state != ActionState::Success {
-                self.state = SessionState::ReadyEnding;
                 return Err(SessionError::EnvironmentScriptFailed {
                     name: env.name.clone(),
                     action: "onExit".into(),
@@ -1792,7 +2179,7 @@ impl Session {
             }
             result.stdout.clone()
         } else {
-            // No exit script — set state based on ending_only (drive_action not called)
+            // No exit script, so drive_action is not called: settle here.
             let now = std::time::SystemTime::now();
             self.action.state = Some(ActionState::Success);
             self.action.started_at = Some(now);
@@ -1800,16 +2187,9 @@ impl Session {
             self.action.status_message = None;
             self.action.fail_message = None;
             self.action.exit_code = None;
-            self.state = if self.ending_only {
-                SessionState::ReadyEnding
-            } else {
-                SessionState::Ready
-            };
+            self.settle_after_action(ActionState::Success);
 
-            log_section_banner(
-                &self.session_id,
-                &format!("Exiting Environment: {}", env.name),
-            );
+            log_exit_banner(&self.session_id);
 
             self.action.ended_at = Some(std::time::SystemTime::now());
 
@@ -1830,6 +2210,17 @@ impl Session {
     /// `step_name` is the name of the step whose task is being run; it is
     /// surfaced as `WrappedStep.Name` to a wrapping environment's
     /// `onWrapTaskRun` hook (RFC 0008).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::InvalidState`] if the session isn't `Ready`, which
+    /// changes nothing. Any other error is a failed action: the action
+    /// status is `Failed` with the error's message and the session is
+    /// ending-only. That covers both a failure before the subprocess starts
+    /// (an undeserializable `resolved_symtab`, a task parameter value that
+    /// can't be coerced to its type) and one from dispatching it (a command
+    /// that can't be started). An action that runs to a non-`Success` state
+    /// returns `Ok` with that state.
     pub async fn run_task(
         &mut self,
         step_name: &str,
@@ -1838,24 +2229,26 @@ impl Session {
         resolved_symtab: Option<&openjd_expr::SerializedSymbolTable>,
         os_env_vars: Option<&HashMap<String, String>>,
     ) -> Result<ActionResult, SessionError> {
-        if self.state != SessionState::Ready {
+        if self.state() != SessionState::Ready {
             return Err(SessionError::InvalidState {
                 expected: vec![SessionState::Ready],
-                current: self.state,
+                current: self.state(),
             });
         }
 
-        let symtab = self.build_symbol_table(task_parameter_values, resolved_symtab)?;
-
         self.action.reset();
-        self.state = SessionState::Running;
+        self.state = StoredState::Running;
         self.notify_callback();
 
         log_section_banner(&self.session_id, "Running Task");
 
+        let symtab = self
+            .build_symbol_table(task_parameter_values, resolved_symtab)
+            .map_err(|e| self.fail_action_setup(e))?;
+
         let cancel_token = self.new_action_cancel_token();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
-        self.cancel.set_action(cancel_token.clone(), cancel_tx);
+        let run_gate = self.cancel.set_action(cancel_token.clone(), cancel_tx);
 
         let env_vars = self.evaluate_env_vars(os_env_vars);
         let mut action_symtab = symtab.clone();
@@ -1983,18 +2376,7 @@ impl Session {
             runner = runner.with_helpers_directory(hdir.clone());
         }
         let mut runner = match self.cross_user.helper.take() {
-            Some(h) => {
-                let r = runner.with_helper(h);
-                match self
-                    .cross_user
-                    .cancel_writer
-                    .as_ref()
-                    .and_then(|f| f.try_clone().ok())
-                {
-                    Some(w) => r.with_cancel_writer(w),
-                    None => r,
-                }
-            }
+            Some(h) => runner.with_helper(h).with_helper_run_gate(run_gate),
             None => runner,
         };
 
@@ -2020,16 +2402,19 @@ impl Session {
         };
 
         // The effective action is now resolved (wrap hook or the step's own
-        // onRun); record its declared cancel grace so helper-pipe cancel
-        // delivery can cap the notify period at it. The default matches
-        // StepScriptRunner's default_cancel_period.
-        self.cancel.set_terminate_delay(declared_terminate_delay(
-            &effective_script.actions.on_run.cancelation,
-            &action_symtab,
-            Some(&lib),
-            &self.limits,
-            Duration::from_secs(120),
-        ));
+        // onRun); record its cancel method so a helper-pipe cancel command
+        // follows it. The default matches StepScriptRunner's
+        // default_cancel_period.
+        self.cancel.set_cancel_method(
+            crate::runner::cancel_method_for_action(
+                &effective_script.actions.on_run.cancelation,
+                &action_symtab,
+                Some(&lib),
+                &self.limits,
+                Duration::from_secs(120),
+            )
+            .ok(),
+        );
 
         // See the note in the onEnter path about Box::pin and the Windows
         // 1 MB thread-stack limit on release builds.
@@ -2067,10 +2452,10 @@ impl Session {
         use_session_env_vars: bool,
         log_banner_message: Option<&str>,
     ) -> Result<crate::subprocess::SubprocessResult, SessionError> {
-        if self.state != SessionState::Ready {
+        if self.state() != SessionState::Ready {
             return Err(SessionError::InvalidState {
                 expected: vec![SessionState::Ready],
-                current: self.state,
+                current: self.state(),
             });
         }
         if command.is_empty() || command.trim().is_empty() {
@@ -2089,7 +2474,7 @@ impl Session {
         }
 
         self.action.reset();
-        self.state = SessionState::Running;
+        self.state = StoredState::Running;
         self.notify_callback();
 
         let env_vars = if use_session_env_vars {
@@ -2123,6 +2508,10 @@ impl Session {
         let cancel_token = self.new_action_cancel_token();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
         self.cancel.set_action(cancel_token.clone(), cancel_tx);
+        // A bare subprocess has no cancelation field: it is a TERMINATE
+        // action. Record it as the task and environment paths do.
+        let cancel_method = crate::runner::CancelMethod::Terminate;
+        self.cancel.set_cancel_method(Some(cancel_method.clone()));
 
         let config = crate::subprocess::SubprocessConfig {
             args: cmd_args,
@@ -2130,7 +2519,7 @@ impl Session {
             working_dir: Some(self.working_directory.clone()),
             timeout,
             user: self.cross_user.user.clone(),
-            cancel_method: crate::runner::CancelMethod::Terminate,
+            cancel_method,
             cancel_request_rx: Some(cancel_rx),
             debug_collect_stdout: self.debug_collect_stdout,
         };
@@ -2182,7 +2571,12 @@ impl Session {
         // helper subprocess would be misreported as Failed.
         let cancel_token = self.new_action_cancel_token();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
-        self.cancel.set_action(cancel_token, cancel_tx);
+        let run_gate = self.cancel.set_action(cancel_token.clone(), cancel_tx);
+        // A bare subprocess is a TERMINATE action. Recording it makes a
+        // `cancel_action` / `SessionCancelHandle` cancel send the helper
+        // TERMINATE, as the same-user path kills at once.
+        let cancel_method = crate::runner::CancelMethod::Terminate;
+        self.cancel.set_cancel_method(Some(cancel_method.clone()));
 
         let mut filter = crate::action_filter::ActionFilter::new(
             &self.session_id,
@@ -2202,7 +2596,7 @@ impl Session {
             working_dir: Some(self.working_directory.clone()),
             timeout: _timeout,
             user: self.cross_user.user.clone(),
-            cancel_method: crate::runner::CancelMethod::Terminate,
+            cancel_method,
             cancel_request_rx: Some(cancel_rx),
             debug_collect_stdout: self.debug_collect_stdout,
         };
@@ -2218,7 +2612,8 @@ impl Session {
             &mut filter,
             &self.session_id,
             tx,
-            self.cross_user.cancel_writer.as_ref(),
+            Some(&run_gate),
+            &cancel_token,
         )
         .await;
 
@@ -2245,11 +2640,7 @@ impl Session {
         self.action.ended_at = Some(std::time::SystemTime::now());
         self.action.exit_code = r.exit_code;
         self.cancel.reset();
-        self.state = if final_state == ActionState::Success {
-            SessionState::Ready
-        } else {
-            SessionState::ReadyEnding
-        };
+        self.settle_after_action(final_state);
         self.notify_callback();
         Ok(crate::subprocess::SubprocessResult {
             state: final_state,
@@ -2313,7 +2704,7 @@ impl Session {
                 self.action.ended_at = Some(std::time::SystemTime::now());
                 self.action.exit_code = None;
                 self.cancel.reset();
-                self.state = SessionState::ReadyEnding;
+                self.settle_after_action(ActionState::Failed);
 
                 if let Some(cb) = &self.callback {
                     if let Some(status) = self.action_status() {
@@ -2337,12 +2728,7 @@ impl Session {
         self.action.ended_at = Some(std::time::SystemTime::now());
         self.action.exit_code = r.exit_code;
         self.cancel.reset();
-
-        self.state = if self.ending_only || final_state != ActionState::Success {
-            SessionState::ReadyEnding
-        } else {
-            SessionState::Ready
-        };
+        self.settle_after_action(final_state);
 
         if let Some(cb) = &self.callback {
             if let Some(status) = self.action_status() {
@@ -2532,9 +2918,12 @@ impl Session {
     /// Populates job parameters (Param.* and RawParam.*), task parameters (Task.Param.* and Task.RawParam.*),
     /// and Session.WorkingDirectory.
     ///
-    /// If `base` is provided, clones it as the starting point (it already contains Param.*, RawParam.*,
-    /// Job.Name, Step.Name, and let bindings) and only layers Session.WorkingDirectory and Task.* on top.
+    /// If `base` is provided, clones it as the starting point (it already contains RawParam.*,
+    /// Param.* for parameters other than `PATH` and `LIST[PATH]`, Job.Name, Step.Name, and let
+    /// bindings), sets Param.* for the `PATH` and `LIST[PATH]` job parameters, path-mapped, from
+    /// self.job_parameter_values, and layers Session.WorkingDirectory and Task.* on top.
     /// If `base` is None, builds from scratch using self.job_parameter_values.
+    /// `specs/sessions/public-api.md` lists the errors.
     pub fn build_symbol_table(
         &self,
         task_parameter_values: Option<&openjd_model::types::TaskParameterSet>,
@@ -2543,6 +2932,11 @@ impl Session {
         use openjd_model::types::TaskParameterType;
 
         let host_path_format = openjd_expr::path_mapping::PathFormat::host();
+        // Parameters are seeded in byte-wise name order, so that when
+        // several values are invalid the error names the same one every
+        // time.
+        let mut job_params: Vec<_> = self.job_parameter_values.iter().collect();
+        job_params.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let mut symtab = if let Some(base) = base {
             // Deserialize with host path format — this is the template→session boundary.
             // Path values stored as Posix in template scope get normalized to host format.
@@ -2554,16 +2948,12 @@ impl Session {
             // Re-apply path mapping to Param.* PATH values from the base symtab.
             // The base (resolved_symtab from create_job) has unmapped paths; the session
             // knows the worker's path mapping rules.
-            for (name, param) in &self.job_parameter_values {
+            for &(name, param) in &job_params {
                 use openjd_model::types::JobParameterType;
                 match param.param_type {
                     JobParameterType::Path => {
-                        let raw = match &param.value {
-                            openjd_expr::ExprValue::String(s) => s.as_str(),
-                            openjd_expr::ExprValue::Path { value, .. } => value.as_str(),
-                            _ => continue,
-                        };
                         let key = format!("Param.{name}");
+                        let raw = Self::path_param_text(&param.value, &key)?;
                         let mapped = self.apply_path_mapping_to_string(&key, raw)?;
                         s.set(
                             &key,
@@ -2575,15 +2965,6 @@ impl Session {
                         .map_err(|e| SessionError::Runtime(format!("Failed to set {key}: {e}")))?;
                     }
                     JobParameterType::ListPath => {
-                        use openjd_expr::ExprValue;
-                        if !matches!(
-                            param.value,
-                            ExprValue::ListString(..)
-                                | ExprValue::ListPath(..)
-                                | ExprValue::Path { .. }
-                        ) {
-                            continue;
-                        }
                         let key = format!("Param.{name}");
                         let mapped = self.map_list_path_param(&key, &param.value)?;
                         s.set(&key, mapped).map_err(|e| {
@@ -2596,7 +2977,7 @@ impl Session {
             s
         } else {
             let mut s = SymbolTable::new();
-            for (name, param) in &self.job_parameter_values {
+            for &(name, param) in &job_params {
                 use openjd_model::types::JobParameterType;
                 // RawParam.* — coerced to declared type so expressions like
                 // {{ RawParam.N + 1 }} work correctly with typed arithmetic.
@@ -2615,11 +2996,7 @@ impl Session {
                 let key = format!("Param.{name}");
                 let mapped_value = match param.param_type {
                     JobParameterType::Path => {
-                        let raw = match &param.value {
-                            openjd_expr::ExprValue::String(s) => s.as_str(),
-                            openjd_expr::ExprValue::Path { value, .. } => value.as_str(),
-                            _ => "",
-                        };
+                        let raw = Self::path_param_text(&param.value, &key)?;
                         let mapped = self.apply_path_mapping_to_string(&key, raw)?;
                         openjd_expr::ExprValue::new_path(
                             mapped,
@@ -2651,16 +3028,22 @@ impl Session {
             .map_err(|e| SessionError::Runtime(format!("Failed to set WorkingDirectory: {e}")))?;
 
         if let Some(task_params) = task_parameter_values {
+            // Name order too, like the job parameters, rather than the
+            // caller's insertion order.
+            let mut task_params: Vec<_> = task_params.iter().collect();
+            task_params.sort_unstable_by(|a, b| a.0.cmp(b.0));
             for (name, tv) in task_params {
-                // Task.RawParam.* — coerced to declared type so expressions
-                // like {{ Task.RawParam.Frame + 1 }} work correctly.
+                // Task.RawParam.* — coerced to the type template validation
+                // gives it (`raw_expr_type`; for CHUNK[INT], `chunk_param_value`), so expressions like
+                // {{ Task.RawParam.Frame + 1 }} work and a PATH's raw value is
+                // the unmapped string, whether it arrives as a string or a
+                // path.
                 let raw_key = format!("Task.RawParam.{name}");
                 let raw_value = match tv.param_type {
-                    TaskParameterType::Path => tv.value.clone(),
-                    TaskParameterType::ChunkInt => tv.value.clone(),
+                    TaskParameterType::ChunkInt => Self::chunk_param_value(&tv.value, &raw_key)?,
                     _ => Self::coerce_param_value(
                         &tv.value,
-                        &tv.param_type.expr_type(),
+                        &tv.param_type.raw_expr_type(),
                         host_path_format,
                         &raw_key,
                     )?,
@@ -2673,18 +3056,14 @@ impl Session {
                 let key = format!("Task.Param.{name}");
                 let param_value = match tv.param_type {
                     TaskParameterType::Path => {
-                        let s = match &tv.value {
-                            openjd_expr::ExprValue::String(s) => s.as_str(),
-                            openjd_expr::ExprValue::Path { value, .. } => value.as_str(),
-                            _ => "",
-                        };
+                        let s = Self::path_param_text(&tv.value, &key)?;
                         let mapped = self.apply_path_mapping_to_string(&key, s)?;
                         openjd_expr::ExprValue::new_path(
                             mapped,
                             openjd_expr::path_mapping::PathFormat::host(),
                         )
                     }
-                    TaskParameterType::ChunkInt => tv.value.clone(),
+                    TaskParameterType::ChunkInt => Self::chunk_param_value(&tv.value, &key)?,
                     _ => Self::coerce_param_value(
                         &tv.value,
                         &tv.param_type.expr_type(),
@@ -2701,6 +3080,47 @@ impl Session {
         Ok(symtab)
     }
 
+    /// The text of a PATH parameter's value, before path mapping.
+    ///
+    /// A PATH value arrives as a string or a path, and its text is mapped
+    /// as given. Any other value fails, naming the parameter (see
+    /// [`Session::non_path_value_error`]).
+    fn path_param_text<'v>(
+        value: &'v openjd_expr::ExprValue,
+        param_key: &str,
+    ) -> Result<&'v str, SessionError> {
+        match value {
+            openjd_expr::ExprValue::String(s) => Ok(s.as_str()),
+            openjd_expr::ExprValue::Path { value, .. } => Ok(value.as_str()),
+            other => Err(Self::non_path_value_error(
+                other,
+                &openjd_expr::ExprType::PATH,
+                param_key,
+            )),
+        }
+    }
+
+    /// The error for a PATH or LIST[PATH] parameter value that path mapping
+    /// cannot take. When `ExprValue::coerce` refuses the value for `target`,
+    /// its error is the one returned. A value it accepts without producing
+    /// text to map gets a message of the same form here: an unresolved
+    /// value, or a ListList whose elements don't match its element type
+    /// hint (which only direct construction of the variant gives).
+    fn non_path_value_error(
+        value: &openjd_expr::ExprValue,
+        target: &openjd_expr::ExprType,
+        param_key: &str,
+    ) -> SessionError {
+        let host = openjd_expr::path_mapping::PathFormat::host();
+        match Self::coerce_param_value(value, target, host, param_key) {
+            Err(e) => e,
+            Ok(_) => SessionError::Runtime(format!(
+                "Failed to coerce parameter '{param_key}': Cannot coerce {} to {target}",
+                value.expr_type()
+            )),
+        }
+    }
+
     /// Coerce a parameter value to its declared type using `ExprValue::coerce`.
     ///
     /// This ensures that string values arriving from the PyO3 boundary are
@@ -2715,6 +3135,42 @@ impl Session {
         value.clone().coerce(target_type, path_format).map_err(|e| {
             SessionError::Runtime(format!("Failed to coerce parameter '{param_key}': {e}"))
         })
+    }
+
+    /// The value of a CHUNK[INT] task parameter as a `range_expr`, its
+    /// `TaskParameterType::expr_type`. A `range_expr` value is kept as given,
+    /// with its display form. A string, as a chunk crosses the language
+    /// boundary, is parsed and written in canonical form, except that a
+    /// string written `<N>-<M>` (white space around it aside), the form of a
+    /// `CONTIGUOUS` chunk, is marked contiguous
+    /// ([`RangeExpr::with_contiguous`](openjd_expr::RangeExpr::with_contiguous))
+    /// and keeps that form: `"5-6"` is written `5-6`, and `"5,6"` and
+    /// `"5-6:1"` are written `5,6`. Any other value fails, naming the
+    /// parameter.
+    fn chunk_param_value(
+        value: &openjd_expr::ExprValue,
+        param_key: &str,
+    ) -> Result<openjd_expr::ExprValue, SessionError> {
+        use openjd_expr::ExprValue;
+        let ExprValue::String(text) = value else {
+            return Self::coerce_param_value(
+                value,
+                &openjd_expr::ExprType::RANGE_EXPR,
+                openjd_expr::path_mapping::PathFormat::host(),
+                param_key,
+            );
+        };
+        let r: openjd_expr::RangeExpr = text.parse().map_err(|e| {
+            SessionError::Runtime(format!("Failed to coerce parameter '{param_key}': {e}"))
+        })?;
+        let contiguous = r.clone().with_contiguous(true);
+        Ok(ExprValue::RangeExpr(
+            if contiguous.to_string() == text.trim() {
+                contiguous
+            } else {
+                r
+            },
+        ))
     }
 
     /// Apply path mapping rules to the value of parameter `key`, returning
@@ -2736,16 +3192,53 @@ impl Session {
 
     /// Map the value of the LIST[PATH] job parameter `key`. A list of
     /// strings becomes a list of host-format paths; a Path or ListPath
-    /// value is mapped in place. Both branches of
-    /// [`build_symbol_table`](Session::build_symbol_table) use this, so a
-    /// value maps the same way with or without a base symbol table.
+    /// value is mapped in place. Any other value is coerced to `list[path]`
+    /// and mapped, which takes an empty list of any element type; a coerce
+    /// error, an unresolved value, or a ListList whose elements don't match
+    /// its element type hint fails, naming the parameter (see
+    /// [`Session::non_path_value_error`]). Both
+    /// branches of [`build_symbol_table`](Session::build_symbol_table) use
+    /// this, so a value maps the same way with or without a base symbol
+    /// table.
     fn map_list_path_param(
         &self,
         key: &str,
         value: &openjd_expr::ExprValue,
     ) -> Result<openjd_expr::ExprValue, SessionError> {
-        let openjd_expr::ExprValue::ListString(elements, _) = value else {
-            return self.apply_path_mapping_to_value(key, value);
+        use openjd_expr::ExprValue;
+        let elements = match value {
+            ExprValue::ListString(elements, _) => elements,
+            ExprValue::ListPath(..) | ExprValue::Path { .. } => {
+                return self.apply_path_mapping_to_value(key, value);
+            }
+            other => {
+                // Any other list that `ExprValue::coerce` takes to
+                // `list[path]` (an empty list of any element type, as the
+                // Python bindings give for `[]`) is mapped like a ListPath.
+                // Coerce returns a value whose type already satisfies the
+                // target as it is, so a ListList (of paths, say) is rebuilt
+                // as a typed list first.
+                let target = openjd_expr::ExprType::list(openjd_expr::ExprType::PATH)
+                    .map_err(|e| SessionError::Runtime(e.message()))?;
+                let host = openjd_expr::path_mapping::PathFormat::host();
+                let coerced = match Self::coerce_param_value(other, &target, host, key)? {
+                    ExprValue::ListList(elements, _, _) => {
+                        ExprValue::make_list(elements, openjd_expr::ExprType::PATH).map_err(
+                            |e| {
+                                SessionError::Runtime(format!(
+                                    "Failed to coerce parameter '{key}': {}",
+                                    e.message()
+                                ))
+                            },
+                        )?
+                    }
+                    v => v,
+                };
+                if matches!(coerced, ExprValue::ListString(..) | ExprValue::ListPath(..)) {
+                    return self.map_list_path_param(key, &coerced);
+                }
+                return Err(Self::non_path_value_error(other, &target, key));
+            }
         };
         let mapped = elements
             .iter()
@@ -3490,6 +3983,122 @@ mod wrap_actions_tests {
 }
 
 #[cfg(test)]
+mod cleanup_failure_log_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_failure_is_an_error_naming_the_path_and_reason() {
+        let err = SessionError::TempDir {
+            path: PathBuf::from("session-dir"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file in use."),
+        };
+        let line = cleanup_failure_log(Path::new("session-dir"), &err);
+        assert_eq!(line.level, log::Level::Error);
+        // Literal so a changed flag fails here: FILE_PATH (2) | EXCEPTION_INFO (16).
+        assert_eq!(line.content.bits(), 18);
+        assert_eq!(
+            line.message,
+            "Files within temporary directory session-dir could not be deleted: file in use"
+        );
+    }
+
+    #[test]
+    fn cleanup_failure_is_logged_through_the_session_logger() {
+        testing_logger::setup();
+        let err = SessionError::TempDir {
+            path: PathBuf::from("session-dir"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file in use"),
+        };
+        log_cleanup_failure("session-1", Path::new("session-dir"), &err);
+        testing_logger::validate(|logs| {
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].level, log::Level::Error);
+            assert_eq!(logs[0].target, "openjd.sessions");
+            assert_eq!(
+                logs[0].body,
+                "Files within temporary directory session-dir could not be deleted: file in use"
+            );
+        });
+    }
+
+    /// A file held open in the embedded files directory for the whole cleanup:
+    /// only the working directory's removal is retried, each attempt is warned
+    /// about, the directory left behind is logged as an error, and the session
+    /// ends.
+    #[cfg(windows)]
+    #[test]
+    fn session_cleanup_logs_a_directory_it_cannot_remove() {
+        use std::os::windows::fs::OpenOptionsExt;
+        testing_logger::setup();
+        let root = tempfile::tempdir().unwrap();
+        let mut session = Session::with_config(SessionConfig {
+            limits: Default::default(),
+            session_id: "session-1".into(),
+            job_parameter_values: Default::default(),
+            session_root_directory: Some(root.path().to_path_buf()),
+            path_mapping_rules: None,
+            retain_working_dir: false,
+            callback: None,
+            os_env_vars: None,
+            user: None,
+            profile: None,
+            cancel_token: None,
+            debug_collect_stdout: false,
+            echo_openjd_directives: true,
+            sticky_bit_policy: crate::tempdir::StickyBitPolicy::Disabled,
+        })
+        .unwrap();
+        let wd = session.working_directory().to_path_buf();
+        let held_path = session.files_directory().join("locked.bin");
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&held_path)
+            .unwrap();
+
+        session.cleanup_with_delays(&[Duration::from_millis(10)]);
+
+        assert_eq!(session.state(), SessionState::Ended);
+        let exe = std::env::current_exe().unwrap();
+        let reason = "The process cannot access the file because it is being used by \
+                      another process";
+        let warning = |end: &str| {
+            format!(
+                "Could not delete temporary directory {}: {reason}. 1 file(s) could not be \
+                 deleted, including {}. Files are still locked open by: {} (pid {}). {end}",
+                wd.display(),
+                held_path.strip_prefix(&wd).unwrap().display(),
+                exe.file_name().unwrap().to_string_lossy(),
+                std::process::id()
+            )
+        };
+        let expected = [
+            (log::Level::Warn, warning("Retrying in 0.01 s.")),
+            (log::Level::Warn, warning("Giving up.")),
+            (
+                log::Level::Error,
+                format!(
+                    "Files within temporary directory {} could not be deleted: {reason}",
+                    wd.display()
+                ),
+            ),
+        ];
+        testing_logger::validate(|logs| {
+            let problems: Vec<_> = logs
+                .iter()
+                .filter(|l| l.level <= log::Level::Warn)
+                .map(|l| (l.level, l.body.clone()))
+                .collect();
+            assert_eq!(problems, expected);
+        });
+        drop(held);
+        std::fs::remove_dir_all(&wd).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod typed_param_seeding_tests {
     //! RED tests for Gap 11: parameter values arrive as strings across the PyO3
     //! boundary and the session symbol table must coerce them to their declared
@@ -3720,7 +4329,11 @@ mod typed_param_seeding_tests {
         // Input: a ListList containing ListString elements that should become ListInt
         let inner1 = ExprValue::ListString(vec!["10".into(), "20".into()], 2);
         let inner2 = ExprValue::ListString(vec!["30".into(), "40".into()], 2);
-        let outer = ExprValue::ListList(vec![inner1, inner2], ExprType::list(ExprType::STRING), 0);
+        let outer = ExprValue::ListList(
+            vec![inner1, inner2],
+            ExprType::list(ExprType::STRING).unwrap(),
+            0,
+        );
         let symtab =
             build_symtab_from_scratch(vec![("Grid", JobParameterType::ListListInt, outer)])
                 .unwrap();
@@ -3841,23 +4454,99 @@ mod typed_param_seeding_tests {
         );
     }
 
+    /// A CHUNK[INT] value given as a string, as it crosses the language
+    /// boundary, is bound to `Task.Param.*` and `Task.RawParam.*` as a
+    /// `range_expr`, the type validation checks. It is written in canonical
+    /// form, except that a string written `<N>-<M>` keeps that form.
     #[test]
-    fn task_chunk_int_stays_string() {
-        // CHUNK[INT] — exempt from coercion, stays as string (range expression string)
-        let symtab = build_symtab_with_task_params(
-            vec![],
-            vec![(
-                "Chunk",
-                TaskParameterType::ChunkInt,
-                ExprValue::String("1-10".into()),
-            )],
-        )
-        .unwrap();
-        let val = symtab.get_value("Task.Param.Chunk").unwrap();
-        // ChunkInt maps to RANGE_EXPR via expr_type(), so coercion would parse it.
-        // But per the brief, ChunkInt is EXEMPT — stays as string.
-        // If the implementation coerces it, we'd get RangeExpr; if exempt, stays String.
-        assert_eq!(val, &ExprValue::String("1-10".into()));
+    fn task_chunk_int_string_is_a_range_expr() {
+        for (text, written) in [
+            ("1-10", "1-10"),
+            ("5-6", "5-6"),
+            ("5,6", "5,6"),
+            (" 1-3 ", "1-3"),
+            (" 5-6 ", "5-6"),
+            ("5-6:1", "5,6"),
+            ("6,5", "5,6"),
+        ] {
+            let symtab = build_symtab_with_task_params(
+                vec![],
+                vec![(
+                    "Chunk",
+                    TaskParameterType::ChunkInt,
+                    ExprValue::String(text.into()),
+                )],
+            )
+            .unwrap();
+            for key in ["Task.Param.Chunk", "Task.RawParam.Chunk"] {
+                let val = symtab.get_value(key).unwrap();
+                assert!(
+                    matches!(val, ExprValue::RangeExpr(_)),
+                    "{key} for {text:?}: expected RangeExpr, got {val:?}"
+                );
+                let expr = format!("{{{{ {key} }}}}");
+                assert_eq!(
+                    eval_str(&symtab, &expr).unwrap(),
+                    written,
+                    "{key} for {text:?}"
+                );
+            }
+            assert_eq!(
+                eval_str(&symtab, "{{ Task.Param.Chunk[0] + 1 }}").unwrap(),
+                if written.starts_with('5') { "6" } else { "2" }
+            );
+        }
+    }
+
+    /// A CHUNK[INT] value that is a range expression is bound to both
+    /// symbols as given, keeping its display form: a contiguous `5-6` stays
+    /// `5-6`, and the same values not marked contiguous are written `5,6`.
+    #[test]
+    fn task_chunk_int_range_expr_keeps_its_display_form() {
+        let r: openjd_expr::RangeExpr = "5-6".parse().unwrap();
+        for (value, written) in [(r.clone().with_contiguous(true), "5-6"), (r, "5,6")] {
+            let symtab = build_symtab_with_task_params(
+                vec![],
+                vec![(
+                    "Chunk",
+                    TaskParameterType::ChunkInt,
+                    ExprValue::RangeExpr(value),
+                )],
+            )
+            .unwrap();
+            for key in ["Task.Param.Chunk", "Task.RawParam.Chunk"] {
+                let expr = format!("{{{{ {key} }}}}");
+                assert_eq!(eval_str(&symtab, &expr).unwrap(), written, "{key}");
+            }
+        }
+    }
+
+    /// A CHUNK[INT] value that is neither a range expression nor its string
+    /// fails symbol table construction, naming the parameter.
+    #[test]
+    fn task_chunk_int_rejects_other_values() {
+        for (value, reason) in [
+            (ExprValue::String("1:5".into()), "Unexpected ':' in '1:5'"),
+            (ExprValue::Int(5), "Cannot coerce int to range_expr"),
+            (
+                ExprValue::new_path("/a".to_string(), openjd_expr::PathFormat::host()),
+                "Cannot coerce path to range_expr",
+            ),
+        ] {
+            let err = build_symtab_with_task_params(
+                vec![],
+                vec![("Chunk", TaskParameterType::ChunkInt, value.clone())],
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                SessionError::Runtime(format!(
+                    "Failed to coerce parameter 'Task.RawParam.Chunk': {reason}"
+                ))
+                .to_string(),
+                "{value:?}"
+            );
+        }
     }
 
     // ── RawParam contract ──
@@ -3873,6 +4562,86 @@ mod typed_param_seeding_tests {
         .unwrap();
         let result = eval_expr(&symtab, "{{RawParam.N + 1}}").unwrap();
         assert_eq!(result, ExprValue::Int(22));
+    }
+
+    /// The session binds `Task.Param.<name>` and `Task.RawParam.<name>` to
+    /// values of the types template validation checks them against,
+    /// `TaskParameterType::expr_type` and `raw_expr_type`, for a value that
+    /// arrives as a string (across the language boundary) or already typed
+    /// (from the parameter space or the CLI).
+    #[test]
+    fn task_param_values_have_the_types_validation_checks() {
+        let host = openjd_expr::PathFormat::host();
+        let range: openjd_expr::RangeExpr = "1-3".parse().unwrap();
+        let cases = [
+            (TaskParameterType::Int, ExprValue::String("7".into())),
+            (TaskParameterType::Int, ExprValue::Int(7)),
+            (TaskParameterType::Float, ExprValue::String("1.5".into())),
+            (TaskParameterType::String, ExprValue::String("s".into())),
+            (
+                TaskParameterType::String,
+                ExprValue::new_path("/s".to_string(), host),
+            ),
+            (TaskParameterType::Path, ExprValue::String("/p".into())),
+            (
+                TaskParameterType::Path,
+                ExprValue::new_path("/p".to_string(), host),
+            ),
+            (TaskParameterType::ChunkInt, ExprValue::RangeExpr(range)),
+            (TaskParameterType::ChunkInt, ExprValue::String("1-3".into())),
+        ];
+        for (t, value) in cases {
+            let symtab =
+                build_symtab_with_task_params(vec![], vec![("X", t, value.clone())]).unwrap();
+            for (key, want) in [
+                ("Task.Param.X", t.expr_type()),
+                ("Task.RawParam.X", t.raw_expr_type()),
+            ] {
+                let got = symtab.get_value(key).unwrap().expr_type();
+                assert_eq!(got, want, "{key} for {t} given {value:?}");
+            }
+        }
+    }
+
+    /// `Task.RawParam.<name>` of a PATH task parameter is the unmapped
+    /// string, whichever variant the value arrives as: the CLI's
+    /// `--task-param` passes a path value, the parameter space a string.
+    /// Template validation types it `string`
+    /// (`TaskParameterType::raw_expr_type`), so a string method such as
+    /// `upper()` that `openjd check` accepts must also run. The path value is
+    /// in POSIX format, so its text is `/a/b` on every host; a Windows path
+    /// value is written with `\` separators.
+    #[test]
+    fn task_raw_param_path_is_a_string_for_a_path_value() {
+        let symtab = build_symtab_with_task_params(
+            vec![],
+            vec![
+                (
+                    "P",
+                    TaskParameterType::Path,
+                    ExprValue::new_path("/a/b".to_string(), openjd_expr::PathFormat::Posix),
+                ),
+                (
+                    "Q",
+                    TaskParameterType::Path,
+                    ExprValue::String("/c/d".into()),
+                ),
+            ],
+        )
+        .unwrap();
+        // `ExprValue`'s `==` equates a string and a path with the same
+        // text, so match the variant.
+        for (key, want) in [("Task.RawParam.P", "/a/b"), ("Task.RawParam.Q", "/c/d")] {
+            let val = symtab.get_value(key).unwrap();
+            assert!(
+                matches!(val, ExprValue::String(s) if s == want),
+                "{key}: expected String({want:?}), got {val:?}"
+            );
+        }
+        assert_eq!(
+            eval_str(&symtab, "{{ Task.RawParam.P.upper() }}").unwrap(),
+            "/A/B"
+        );
     }
 
     #[test]
@@ -3904,6 +4673,61 @@ mod typed_param_seeding_tests {
         let result = eval_str(&symtab, "value={{Param.V}}").unwrap();
         // Float64::with_str preserves the original display string "2.500"
         assert_eq!(result, "value=2.500");
+    }
+
+    #[test]
+    fn padded_numeric_values_ignore_white_space() {
+        // Seeding coerces an INT or FLOAT value given as a string, and that
+        // coercion ignores white space around the number (Expression Language
+        // §1.2.3, as for Template Schemas §7.5 numeric strings), for job and
+        // task parameters; a FLOAT keeps its text without the white space.
+        let symtab = build_symtab_with_task_params(
+            vec![
+                ("N", JobParameterType::Int, ExprValue::String(" 5 ".into())),
+                (
+                    "V",
+                    JobParameterType::Float,
+                    ExprValue::String("\t2.50\u{3000}".into()),
+                ),
+            ],
+            vec![
+                ("I", TaskParameterType::Int, ExprValue::String("7\n".into())),
+                (
+                    "F",
+                    TaskParameterType::Float,
+                    ExprValue::String("\u{a0}1.250".into()),
+                ),
+            ],
+        )
+        .unwrap();
+        let result = eval_str(
+            &symtab,
+            "{{RawParam.N}} {{Param.V}} {{Task.RawParam.I}} {{Task.Param.F}}",
+        )
+        .unwrap();
+        assert_eq!(result, "5 2.50 7 1.250");
+        assert_eq!(
+            eval_expr(&symtab, "{{Param.N + Task.Param.I}}").unwrap(),
+            ExprValue::Int(12)
+        );
+        // Other characters, and white space inside the number, are errors.
+        for (value, reason) in [
+            ("\u{200b}5", "invalid digit found in string"),
+            ("5\u{1c}", "invalid digit found in string"),
+            ("5 0", "invalid digit found in string"),
+        ] {
+            let msg = build_symtab_from_scratch(vec![(
+                "N",
+                JobParameterType::Int,
+                ExprValue::String(value.into()),
+            )])
+            .expect_err("expected an error")
+            .to_string();
+            assert_eq!(
+                msg,
+                format!("Failed to coerce parameter 'RawParam.N': Cannot convert '{value}' to int: {reason}")
+            );
+        }
     }
 
     // ── Bad values (must produce errors, not panics or silent passthrough) ──
@@ -3959,5 +4783,708 @@ mod typed_param_seeding_tests {
             "Failed to coerce parameter 'RawParam.Tiles': \
              Cannot convert 'abc' to int: invalid digit found in string"
         );
+    }
+
+    // ── A PATH parameter whose value is neither a string nor a path ──
+    //
+    // Each of `build_symbol_table`'s three PATH arms must fail and name the
+    // parameter, rather than bind an empty path or keep an unmapped value.
+
+    #[test]
+    fn path_job_param_with_a_non_path_value_errors() {
+        let msg = build_symtab_from_scratch(vec![("P", JobParameterType::Path, ExprValue::Int(5))])
+            .expect_err("expected an error")
+            .to_string();
+        assert_eq!(
+            msg,
+            "Failed to coerce parameter 'Param.P': Cannot coerce int to path"
+        );
+    }
+
+    #[test]
+    fn path_job_param_with_a_non_path_value_errors_with_a_base_symtab() {
+        let mut session = Session::new_for_test(PathBuf::from("/tmp/test"));
+        session.set_job_parameter_values_for_test(HashMap::from([(
+            "P".to_string(),
+            JobParameterValue {
+                param_type: JobParameterType::Path,
+                value: ExprValue::Bool(true),
+            },
+        )]));
+        let mut base = openjd_model::symbol_table::SymbolTable::new();
+        base.set("RawParam.P", ExprValue::Bool(true)).unwrap();
+        let base = openjd_expr::SerializedSymbolTable::from_symtab(&base);
+        let msg = session
+            .build_symbol_table(None, Some(&base))
+            .expect_err("expected an error")
+            .to_string();
+        assert_eq!(
+            msg,
+            "Failed to coerce parameter 'Param.P': Cannot coerce bool to path"
+        );
+    }
+
+    #[test]
+    fn path_task_param_with_a_non_path_value_errors() {
+        let msg = build_symtab_with_task_params(
+            vec![],
+            vec![(
+                "F",
+                TaskParameterType::Path,
+                ExprValue::Float(openjd_expr::value::Float64::new(1.5).unwrap()),
+            )],
+        )
+        .expect_err("expected an error")
+        .to_string();
+        assert_eq!(
+            msg,
+            "Failed to coerce parameter 'Task.Param.F': Cannot coerce float to path"
+        );
+    }
+
+    #[test]
+    fn path_job_param_with_an_unresolved_value_errors() {
+        let msg = build_symtab_from_scratch(vec![(
+            "P",
+            JobParameterType::Path,
+            ExprValue::Unresolved(ExprType::PATH),
+        )])
+        .expect_err("expected an error")
+        .to_string();
+        assert_eq!(
+            msg,
+            "Failed to coerce parameter 'Param.P': Cannot coerce unresolved[path] to path"
+        );
+    }
+
+    #[test]
+    fn unresolved_values_coerce_accepts_still_fail() {
+        for (ptype, value, expected) in [
+            (
+                JobParameterType::Path,
+                ExprValue::Unresolved(ExprType::STRING),
+                "Failed to coerce parameter 'Param.X': Cannot coerce unresolved[string] to path",
+            ),
+            (
+                JobParameterType::ListPath,
+                ExprValue::Unresolved(ExprType::list(ExprType::STRING).unwrap()),
+                "Failed to coerce parameter 'Param.X': \
+                 Cannot coerce unresolved[list[string]] to list[path]",
+            ),
+        ] {
+            let msg = build_symtab_from_scratch(vec![("X", ptype, value)])
+                .expect_err("expected an error")
+                .to_string();
+            assert_eq!(msg, expected);
+        }
+    }
+
+    #[test]
+    fn path_job_param_with_an_unresolved_non_path_value_errors_as_coerce_does() {
+        let msg = build_symtab_from_scratch(vec![(
+            "P",
+            JobParameterType::Path,
+            ExprValue::Unresolved(ExprType::INT),
+        )])
+        .expect_err("expected an error")
+        .to_string();
+        assert_eq!(
+            msg,
+            "Failed to coerce parameter 'Param.P': Cannot coerce int to path"
+        );
+    }
+
+    #[test]
+    fn list_path_job_param_with_an_empty_list_of_another_type_maps_to_an_empty_list() {
+        // The Python bindings give a plain `[]` as an empty list of nulltype.
+        for value in [
+            ExprValue::make_list(vec![], ExprType::NULLTYPE).unwrap(),
+            ExprValue::ListInt(vec![]),
+        ] {
+            let params = || vec![("L", JobParameterType::ListPath, value.clone())];
+            for symtab in [
+                build_symtab_from_scratch(params()).unwrap(),
+                build_symtab_with_base(params()).unwrap(),
+            ] {
+                assert_eq!(
+                    eval_expr(&symtab, "{{ len(Param.L) }}").unwrap(),
+                    ExprValue::Int(0),
+                    "{value:?}"
+                );
+                assert!(
+                    matches!(
+                        symtab.get_value("Param.L"),
+                        Some(ExprValue::ListPath(items, _, _)) if items.is_empty()
+                    ),
+                    "{value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_path_job_param_with_a_list_of_non_paths_errors() {
+        let msg = build_symtab_from_scratch(vec![(
+            "L",
+            JobParameterType::ListPath,
+            ExprValue::ListInt(vec![1]),
+        )])
+        .expect_err("expected an error")
+        .to_string();
+        assert_eq!(
+            msg,
+            "Failed to coerce parameter 'Param.L': Cannot coerce int to path"
+        );
+    }
+
+    /// Build with a base symbol table: the re-apply over `Param.*`.
+    fn build_symtab_with_base(
+        params: Vec<(&str, JobParameterType, ExprValue)>,
+    ) -> Result<openjd_model::symbol_table::SymbolTable, SessionError> {
+        let mut session = Session::new_for_test(PathBuf::from("/tmp/test"));
+        let mut base = openjd_model::symbol_table::SymbolTable::new();
+        let mut job_params = HashMap::new();
+        for (name, ptype, value) in params {
+            base.set(&format!("RawParam.{name}"), value.clone())
+                .unwrap();
+            job_params.insert(
+                name.to_string(),
+                JobParameterValue {
+                    param_type: ptype,
+                    value,
+                },
+            );
+        }
+        session.set_job_parameter_values_for_test(job_params);
+        let base = openjd_expr::SerializedSymbolTable::from_symtab(&base);
+        session.build_symbol_table(None, Some(&base))
+    }
+
+    #[test]
+    fn list_path_job_param_with_a_non_list_value_errors() {
+        let value = ExprValue::Int(5);
+        let expected = "Failed to coerce parameter 'Param.L': Cannot coerce int to list[path]";
+        let params = || vec![("L", JobParameterType::ListPath, value.clone())];
+        let msg = build_symtab_from_scratch(params())
+            .expect_err("from scratch")
+            .to_string();
+        assert_eq!(msg, expected);
+        let msg = build_symtab_with_base(params())
+            .expect_err("with a base")
+            .to_string();
+        assert_eq!(msg, expected);
+    }
+
+    #[test]
+    fn list_path_job_param_with_an_empty_list_maps_to_an_empty_list() {
+        let params = || {
+            vec![(
+                "L",
+                JobParameterType::ListPath,
+                ExprValue::ListString(vec![], 0),
+            )]
+        };
+        for symtab in [
+            build_symtab_from_scratch(params()).unwrap(),
+            build_symtab_with_base(params()).unwrap(),
+        ] {
+            assert_eq!(
+                eval_expr(&symtab, "{{ len(Param.L) }}").unwrap(),
+                ExprValue::Int(0)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_parameters_are_reported_in_name_order() {
+        // Each run builds a fresh job parameter HashMap, whose iteration
+        // order is seeded per map, so it can differ between runs. The error
+        // names the first invalid job parameter by name, and among task
+        // parameters (checked after every job parameter) the first by name
+        // rather than the first inserted.
+        for run in 0..32 {
+            let params = ["P5", "P3", "p0", "P1", "P4", "P2"]
+                .into_iter()
+                .map(|n| (n, JobParameterType::Path, ExprValue::Int(1)))
+                .collect();
+            let msg = build_symtab_from_scratch(params)
+                .expect_err("expected an error")
+                .to_string();
+            assert_eq!(
+                msg, "Failed to coerce parameter 'Param.P1': Cannot coerce int to path",
+                "run {run}"
+            );
+            let params = ["P5", "P3", "P1", "P4", "P2"]
+                .into_iter()
+                .map(|n| (n, JobParameterType::Path, ExprValue::Int(1)))
+                .collect();
+            let msg = build_symtab_with_base(params)
+                .expect_err("expected an error with a base")
+                .to_string();
+            assert_eq!(
+                msg, "Failed to coerce parameter 'Param.P1': Cannot coerce int to path",
+                "run {run}, with a base"
+            );
+            let msg = build_symtab_with_task_params(
+                vec![],
+                ["T5", "T3", "T1", "T4", "T2"]
+                    .into_iter()
+                    .map(|n| (n, TaskParameterType::Int, ExprValue::String("x".into())))
+                    .collect(),
+            )
+            .expect_err("expected an error")
+            .to_string();
+            assert_eq!(
+                msg,
+                "Failed to coerce parameter 'Task.RawParam.T1': \
+                 Cannot convert 'x' to int: invalid digit found in string",
+                "run {run}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod stored_state_tests {
+    //! Ending-only mode is stored only in `Session::ending_only`, and
+    //! `ReadyEnding` is derived from it (spec § Brittle Sessions). These
+    //! tests pin `state()`'s mapping and `set_state_for_test`'s translation
+    //! against the private fields. Behavior is covered end to end in
+    //! `tests/integration/test_brittle_session.rs`.
+    use super::*;
+
+    fn session(tmp: &tempfile::TempDir) -> Session {
+        Session::new_for_test(tmp.path().to_path_buf())
+    }
+
+    /// `state()` for every stored state, with and without ending-only mode.
+    #[test]
+    fn state_derives_ready_ending_from_the_flag() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = session(&tmp);
+        for (stored, ending_only, expected) in [
+            (StoredState::Ready, false, SessionState::Ready),
+            (StoredState::Ready, true, SessionState::ReadyEnding),
+            (StoredState::Running, false, SessionState::Running),
+            (StoredState::Running, true, SessionState::Running),
+            (StoredState::Canceling, false, SessionState::Canceling),
+            (StoredState::Canceling, true, SessionState::Canceling),
+            (StoredState::Ended, false, SessionState::Ended),
+            (StoredState::Ended, true, SessionState::Ended),
+        ] {
+            s.state = stored;
+            s.ending_only = ending_only;
+            assert_eq!(
+                s.state(),
+                expected,
+                "{stored:?}, ending_only = {ending_only}"
+            );
+        }
+    }
+
+    /// `set_state_for_test` never clears ending-only mode: `ReadyEnding`
+    /// stores `Ready` and sets the flag, and every other state is stored as
+    /// given with the flag left as it was.
+    #[test]
+    fn set_state_for_test_never_clears_ending_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for ending_only in [false, true] {
+            for (requested, stored, flag_after) in [
+                (SessionState::ReadyEnding, StoredState::Ready, true),
+                (SessionState::Ready, StoredState::Ready, ending_only),
+                (SessionState::Running, StoredState::Running, ending_only),
+                (SessionState::Canceling, StoredState::Canceling, ending_only),
+                (SessionState::Ended, StoredState::Ended, ending_only),
+            ] {
+                let mut s = session(&tmp);
+                s.ending_only = ending_only;
+                s.set_state_for_test(requested);
+                let what = format!("{requested:?} with ending_only = {ending_only}");
+                assert_eq!(s.state, stored, "{what}");
+                assert_eq!(s.ending_only, flag_after, "{what}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod helper_cancel_command_tests {
+    //! `cancel_action` and `SessionCancelHandle::cancel` write the same
+    //! helper cancel command as `run_via_helper`'s timeout and bare-token
+    //! branches, all through `cross_user_helper::helper_cancel_line`, from
+    //! the action's recorded cancel method.
+    use super::*;
+    use crate::cross_user_helper::helper_cancel_line;
+    use crate::runner::CancelMethod;
+    use std::io::Read;
+
+    const TOKEN: &str = "AbCdEfGhIjKlMnOpQrStUv";
+
+    /// A Running session with an injected cancel pipe (a file), the helper
+    /// token, a registered action whose Run command counts as written and,
+    /// if given, its recorded method.
+    fn session(
+        tmp: &tempfile::TempDir,
+        method: Option<CancelMethod>,
+    ) -> (Session, std::path::PathBuf) {
+        let (s, path, gate) = session_before_run(tmp, method);
+        gate.start_run::<(), ()>(&mut (), |_| Ok(()), |_, _| panic!("no cancel is held"))
+            .unwrap();
+        (s, path)
+    }
+
+    /// Like [`session`], but the action's Run command isn't written yet.
+    /// Returns the action's gate.
+    fn session_before_run(
+        tmp: &tempfile::TempDir,
+        method: Option<CancelMethod>,
+    ) -> (
+        Session,
+        std::path::PathBuf,
+        Arc<crate::cross_user_helper::HelperRunGate>,
+    ) {
+        let mut s = Session::new_for_test(tmp.path().to_path_buf());
+        let path = tmp.path().join("cancel_writer.log");
+        let writer = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        s.set_cancel_writer_for_test(writer);
+        s.set_helper_auth_token_for_test(TOKEN.into());
+        s.set_state_for_test(SessionState::Running);
+        // As on a session with a helper, so cancels go through the gate.
+        s.cancel.helper_routed = true;
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let gate = s.cancel.set_action(CancellationToken::new(), tx);
+        s.cancel.set_cancel_method(method);
+        (s, path, gate)
+    }
+
+    fn written(path: &std::path::Path) -> String {
+        let mut buf = String::new();
+        std::fs::File::open(path)
+            .unwrap()
+            .read_to_string(&mut buf)
+            .unwrap();
+        buf
+    }
+
+    fn methods() -> Vec<CancelMethod> {
+        vec![
+            CancelMethod::Terminate,
+            CancelMethod::NotifyThenTerminate {
+                terminate_delay: Duration::from_millis(500),
+            },
+            CancelMethod::NotifyThenTerminate {
+                terminate_delay: Duration::from_secs(10),
+            },
+        ]
+    }
+
+    fn limits() -> Vec<Option<Duration>> {
+        vec![
+            None,
+            Some(Duration::ZERO),
+            Some(Duration::from_secs(3)),
+            Some(Duration::from_secs(60)),
+        ]
+    }
+
+    /// For each method and time limit, `cancel_action` and the handle write
+    /// exactly `helper_cancel_line(token, method, time_limit)`. With no time
+    /// limit that is also what `run_via_helper`'s `send_cancel_command`
+    /// sends for a timeout or a bare token cancel, so one action gets one
+    /// command.
+    #[test]
+    fn cancel_action_and_handle_write_the_shared_builder_line() {
+        for method in methods() {
+            for limit in limits() {
+                let expected = format!("{}\n", helper_cancel_line(Some(TOKEN), &method, limit));
+
+                let tmp = tempfile::TempDir::new().unwrap();
+                let (mut s, path) = session(&tmp, Some(method.clone()));
+                s.cancel_action(limit, false).unwrap();
+                assert_eq!(
+                    written(&path),
+                    expected,
+                    "cancel_action: {method} with time_limit {limit:?}"
+                );
+
+                let tmp = tempfile::TempDir::new().unwrap();
+                let (s, path) = session(&tmp, Some(method.clone()));
+                assert!(s.cancel_handle().cancel(limit, false));
+                assert_eq!(
+                    written(&path),
+                    expected,
+                    "handle: {method} with time_limit {limit:?}"
+                );
+            }
+        }
+    }
+
+    /// A TERMINATE action cancelled with no time limit gets
+    /// TERMINATE, not NOTIFY_THEN_TERMINATE with the 5 s default.
+    #[test]
+    fn cancel_action_on_terminate_action_writes_terminate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut s, path) = session(&tmp, Some(CancelMethod::Terminate));
+        s.cancel_action(None, false).unwrap();
+        assert_eq!(
+            written(&path),
+            format!("{{\"token\":\"{TOKEN}\",\"cancel\":\"TERMINATE\"}}\n")
+        );
+    }
+
+    /// With no method recorded (it failed to resolve), a cancel after Run
+    /// keeps the earlier form of the command:
+    /// the time limit as the grace, and the 5 s default without one. A
+    /// limit under one second (zero included) gives TERMINATE.
+    #[test]
+    fn cancel_action_without_recorded_method_keeps_the_legacy_command() {
+        for (limit, expected) in [
+            (
+                None,
+                format!(
+                    r#"{{"token":"{TOKEN}","cancel":"NOTIFY_THEN_TERMINATE","notifyPeriodInSeconds":{DEFAULT_CANCEL_NOTIFY_PERIOD_SECS}}}"#
+                ),
+            ),
+            (
+                Some(Duration::from_secs(60)),
+                format!(
+                    r#"{{"token":"{TOKEN}","cancel":"NOTIFY_THEN_TERMINATE","notifyPeriodInSeconds":60}}"#
+                ),
+            ),
+            (
+                Some(Duration::from_millis(1500)),
+                format!(
+                    r#"{{"token":"{TOKEN}","cancel":"NOTIFY_THEN_TERMINATE","notifyPeriodInSeconds":1}}"#
+                ),
+            ),
+            (
+                Some(Duration::from_millis(500)),
+                format!(r#"{{"token":"{TOKEN}","cancel":"TERMINATE"}}"#),
+            ),
+            (
+                Some(Duration::ZERO),
+                format!(r#"{{"token":"{TOKEN}","cancel":"TERMINATE"}}"#),
+            ),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (mut s, path) = session(&tmp, None);
+            s.cancel_action(limit, false).unwrap();
+            assert_eq!(
+                written(&path),
+                format!("{expected}\n"),
+                "time_limit {limit:?}"
+            );
+        }
+    }
+    /// A cancel that lands before the helper's Run command is written (the
+    /// Unix helper would drop it) writes nothing. The gate holds it, and the Run
+    /// writer gets its time limit right after Run, once, from either
+    /// `cancel_action` or the handle.
+    #[test]
+    fn cancel_before_run_is_held_until_run_is_written() {
+        for limit in limits() {
+            for via_handle in [false, true] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let (mut s, path, gate) = session_before_run(&tmp, Some(CancelMethod::Terminate));
+                if via_handle {
+                    assert!(s.cancel_handle().cancel(limit, false));
+                } else {
+                    s.cancel_action(limit, false).unwrap();
+                }
+                assert_eq!(written(&path), "", "handle={via_handle} {limit:?}");
+                let mut held = Vec::new();
+                gate.start_run::<(), ()>(
+                    &mut (),
+                    |_| Ok(()),
+                    |_, l| {
+                        held.push(l);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(held, [limit], "handle={via_handle}");
+                // Run is written now: a further cancel goes to the pipe.
+                assert!(s.cancel_handle().cancel(limit, false));
+                assert_eq!(
+                    written(&path),
+                    format!(
+                        "{}\n",
+                        helper_cancel_line(Some(TOKEN), &CancelMethod::Terminate, limit)
+                    ),
+                );
+            }
+        }
+    }
+
+    /// A handle made while every dup of the cancel pipe fails still writes
+    /// a cancel after Run: it shares the session's pipe rather than holding
+    /// a dup of its own.
+    #[test]
+    fn handle_made_while_dups_fail_writes_after_run() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut s, path) = session(&tmp, Some(CancelMethod::Terminate));
+        s.fail_cancel_pipe_dup_for_test();
+        assert!(s.clone_cancel_writer().is_none());
+        assert!(s.cancel_handle().cancel(None, false));
+        assert_eq!(
+            written(&path),
+            format!(
+                "{}\n",
+                helper_cancel_line(Some(TOKEN), &CancelMethod::Terminate, None)
+            ),
+        );
+    }
+
+    /// Each action gets a new gate: a cancel held for one action that never
+    /// wrote Run (for example, its setup failed) does not reach the next.
+    #[test]
+    fn held_cancel_does_not_carry_over_to_the_next_action() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (s, _path, _old_gate) = session_before_run(&tmp, None);
+        assert!(s.cancel_handle().cancel(None, false));
+        s.cancel.reset();
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let gate = s.cancel.set_action(CancellationToken::new(), tx);
+        gate.start_run::<(), ()>(
+            &mut (),
+            |_| Ok(()),
+            |_, _| panic!("the earlier cancel must not carry over"),
+        )
+        .unwrap();
+    }
+    /// A pipe whose buffer is full, so the next write to `writer` blocks
+    /// until `reader` is drained.
+    #[cfg(unix)]
+    fn full_pipe() -> (std::io::PipeReader, std::fs::File) {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use std::io::Write;
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut writer = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+        fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+        let chunk = [b'x'; 4096];
+        loop {
+            match writer.write(&chunk) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        fcntl(&writer, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
+        (reader, writer)
+    }
+
+    /// `cancel_action` and the handle send the watch value before they write
+    /// the helper command: once the command is written the helper can kill
+    /// the process and report its exit, and the run loop classifies it
+    /// Canceled only if the watch channel fired or the token is cancelled.
+    /// The test blocks the command write on a full pipe and checks that the
+    /// watch has already fired.
+    #[cfg(unix)]
+    #[test]
+    fn cancel_sends_the_watch_value_before_the_helper_command() {
+        use std::io::Read;
+        for via_handle in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (mut s, _path) = session(&tmp, Some(CancelMethod::Terminate));
+            let (mut reader, writer) = full_pipe();
+            s.set_cancel_writer_for_test(writer);
+            let mut watch = s.cancel.lock().request_tx.as_ref().unwrap().subscribe();
+            let token = s.cancel.lock().token.clone().unwrap();
+            let canceller = if via_handle {
+                let handle = s.cancel_handle();
+                std::thread::spawn(move || {
+                    assert!(handle.cancel(None, false));
+                    s
+                })
+            } else {
+                std::thread::spawn(move || {
+                    s.cancel_action(None, false).unwrap();
+                    s
+                })
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !watch.has_changed().unwrap() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "handle={via_handle}: the watch value must be sent before the \
+                     helper command, which is blocked"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !token.is_cancelled(),
+                "handle={via_handle}: the token is cancelled after the command"
+            );
+            // Drain the pipe so the blocked write finishes.
+            let drain = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = reader.read_to_end(&mut buf);
+                buf
+            });
+            let s = canceller.join().unwrap();
+            assert!(token.is_cancelled());
+            drop(s);
+            let buf = drain.join().unwrap();
+            let line = format!(
+                "{}\n",
+                helper_cancel_line(Some(TOKEN), &CancelMethod::Terminate, None)
+            );
+            assert!(buf.ends_with(line.as_bytes()), "handle={via_handle}");
+            let _ = watch.borrow_and_update();
+        }
+    }
+    /// Two threads writing cancel commands to one pipe at once never mix
+    /// their lines: each is one write, under Unix's PIPE_BUF. The helper's runner
+    /// skips a line it can't parse, so a mixed line would lose both cancels.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_cancel_lines_stay_whole() {
+        use std::io::BufRead;
+        let (reader, writer) = std::io::pipe().unwrap();
+        let writer = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+        const N: usize = 5000;
+        let writers: Vec<_> = (0..2u64)
+            .map(|i| {
+                let w = writer.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    let method = CancelMethod::NotifyThenTerminate {
+                        terminate_delay: Duration::from_secs(10 + i),
+                    };
+                    for _ in 0..N {
+                        send_helper_cancel_command(&w, Some(TOKEN), None, Some(&method));
+                    }
+                })
+            })
+            .collect();
+        drop(writer);
+        let lines = std::thread::spawn(move || {
+            std::io::BufReader::new(reader)
+                .lines()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        let lines = lines.join().unwrap();
+        assert_eq!(lines.len(), 2 * N);
+        for line in &lines {
+            serde_json::from_str::<crate::helper_protocol::Command>(line)
+                .unwrap_or_else(|e| panic!("mixed cancel line {line:?}: {e}"));
+        }
+    }
+
+    /// The test seam makes `clone_cancel_writer`'s dup fail.
+    #[test]
+    fn clone_cancel_writer_honours_the_test_seam() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (mut s, _path) = session(&tmp, None);
+        assert!(s.clone_cancel_writer().is_some());
+        s.fail_cancel_pipe_dup_for_test();
+        assert!(s.clone_cancel_writer().is_none());
     }
 }

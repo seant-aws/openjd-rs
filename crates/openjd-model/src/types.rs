@@ -11,8 +11,20 @@ use std::collections::HashMap;
 use std::fmt;
 
 use indexmap::IndexMap;
-use openjd_expr::ExprType;
+use openjd_expr::{ExprType, ExpressionError};
 use serde::{Deserialize, Serialize};
+
+/// A fixed expression type written from constants, such as `list[string]`
+/// or `int | nulltype`, built with one of the fallible `ExprType`
+/// constructors.
+///
+/// Only for such a type, never for one derived from a template or a
+/// caller: it is at most 3 deep, far below
+/// [`MAX_TYPE_DEPTH`](openjd_expr::MAX_TYPE_DEPTH), so the constructor
+/// cannot fail and the panic is unreachable.
+pub(crate) fn fixed_type(t: Result<ExprType, ExpressionError>) -> ExprType {
+    t.expect("a fixed type written from constants is far below MAX_TYPE_DEPTH")
+}
 
 // ── String-typed enums for compile-time safety ──
 
@@ -272,6 +284,18 @@ impl JobParameterType {
         }
     }
 
+    /// The `ExprType` of `RawParam.<name>` (and `Env.RawParam.<name>`) for
+    /// this type: [`expr_type`](Self::expr_type), except `string` for PATH
+    /// and `list[string]` for LIST[PATH], since a raw path is unmapped and
+    /// may be in another operating system's format.
+    pub(crate) fn raw_expr_type(&self) -> ExprType {
+        match self {
+            Self::Path => ExprType::STRING,
+            Self::ListPath => fixed_type(ExprType::list(ExprType::STRING)),
+            _ => self.expr_type(),
+        }
+    }
+
     /// Returns the `ExprType` this parameter produces in the symbol table.
     pub fn expr_type(&self) -> ExprType {
         match self {
@@ -281,12 +305,14 @@ impl JobParameterType {
             Self::Path => ExprType::PATH,
             Self::Bool => ExprType::BOOL,
             Self::RangeExpr => ExprType::RANGE_EXPR,
-            Self::ListString => ExprType::list(ExprType::STRING),
-            Self::ListInt => ExprType::list(ExprType::INT),
-            Self::ListFloat => ExprType::list(ExprType::FLOAT),
-            Self::ListPath => ExprType::list(ExprType::PATH),
-            Self::ListBool => ExprType::list(ExprType::BOOL),
-            Self::ListListInt => ExprType::list(ExprType::list(ExprType::INT)),
+            Self::ListString => fixed_type(ExprType::list(ExprType::STRING)),
+            Self::ListInt => fixed_type(ExprType::list(ExprType::INT)),
+            Self::ListFloat => fixed_type(ExprType::list(ExprType::FLOAT)),
+            Self::ListPath => fixed_type(ExprType::list(ExprType::PATH)),
+            Self::ListBool => fixed_type(ExprType::list(ExprType::BOOL)),
+            Self::ListListInt => {
+                fixed_type(ExprType::list(fixed_type(ExprType::list(ExprType::INT))))
+            }
         }
     }
 }
@@ -321,11 +347,11 @@ pub enum TaskParameterType {
 /// `string? | list[string]`: a STRING or PATH task parameter's range list
 /// element, or a `hostRequirements` attribute `anyOf`/`allOf` value.
 pub(crate) fn string_list_item_target() -> ExprType {
-    ExprType::union(vec![
+    fixed_type(ExprType::union(vec![
         ExprType::NULLTYPE,
         ExprType::STRING,
-        ExprType::list(ExprType::STRING),
-    ])
+        fixed_type(ExprType::list(ExprType::STRING)),
+    ]))
 }
 
 impl TaskParameterType {
@@ -355,10 +381,10 @@ impl TaskParameterType {
     /// it only with EXPR. Without EXPR they resolve to a string, the base
     /// `<TaskParameterStringValue>`, which parses as an `<intstring>` or a
     /// `<floatstring>`. A base format string cannot produce `null` or a
-    /// list, and the string parse tolerates surrounding whitespace, which
-    /// §1.2.3 coercion does not, so base templates keep the 2023-09
-    /// behavior. For STRING and PATH the two forms give the same result
-    /// without EXPR.
+    /// list, so base templates keep the 2023-09 behavior. Both forms ignore
+    /// white space around the number (Template Schemas §7.5, Expression
+    /// Language §1.2.3), so a padded number gives the same value either way.
+    /// For STRING and PATH the two forms give the same result without EXPR.
     ///
     /// A FLOAT element's target also accepts `int`, so an integer renders as
     /// written (`10`, not `10.0`), the way the `<floatstring>` it denotes
@@ -380,8 +406,9 @@ impl TaskParameterType {
             choices.push(ExprType::INT);
         }
         choices.push(item.clone());
-        choices.push(ExprType::list(item));
-        Some(ExprType::union(choices))
+        // `item` is a scalar, so the union is 3 deep.
+        choices.push(fixed_type(ExprType::list(item)));
+        Some(fixed_type(ExprType::union(choices)))
     }
 
     /// Returns the canonical spec string.
@@ -395,7 +422,11 @@ impl TaskParameterType {
         }
     }
 
-    /// Returns the `ExprType` this parameter produces in the symbol table.
+    /// The `ExprType` of `Task.Param.<name>` for a task parameter of this
+    /// type (Expression Language, "Task Parameter Types"), with
+    /// [`raw_expr_type`](Self::raw_expr_type) for `Task.RawParam.<name>`.
+    /// Template validation and job creation type a task parameter's symbols
+    /// by these two methods, and the session binds values of these types.
     pub fn expr_type(&self) -> ExprType {
         match self {
             Self::Int => ExprType::INT,
@@ -403,6 +434,18 @@ impl TaskParameterType {
             Self::String => ExprType::STRING,
             Self::Path => ExprType::PATH,
             Self::ChunkInt => ExprType::RANGE_EXPR,
+        }
+    }
+
+    /// The `ExprType` of `Task.RawParam.<name>` for a task parameter of this
+    /// type: [`expr_type`](Self::expr_type), except `string` for PATH. A raw
+    /// path has no path mapping applied and may be in another operating
+    /// system's format, so it is a string, as `RawParam.<name>` of a PATH job
+    /// parameter is.
+    pub fn raw_expr_type(&self) -> ExprType {
+        match self {
+            Self::Path => ExprType::STRING,
+            _ => self.expr_type(),
         }
     }
 }
@@ -474,11 +517,21 @@ pub enum ModelExtension {
     /// `WRAP_ACTIONS` — enables `onWrapEnvEnter`, `onWrapTaskRun`, and
     /// `onWrapEnvExit` on `<EnvironmentActions>`. See RFC 0008.
     WrapActions,
+    /// `ENV_PARAMS` (RFC 0010), not yet fully implemented. Decoding
+    /// accepts a template that lists it only when the caller sets
+    /// [`CallerLimits::accept_unreleased_env_params`]; otherwise the name
+    /// is reported as unsupported, as for an unknown extension. It is not
+    /// in [`ALL`](Self::ALL), and [`FromStr`](std::str::FromStr) does not
+    /// parse it. A document that lists it must also list
+    /// [`Expr`](Self::Expr) (Template Schemas §1.1 item 3).
+    #[doc(hidden)]
+    EnvParams,
 }
 
 impl ModelExtension {
-    /// All extension variants, in a stable order for iteration and
-    /// for building default "enable all" allowlists.
+    /// All extension variants that the library fully supports, in a
+    /// stable order for iteration and for building default "enable all"
+    /// allowlists.
     pub const ALL: &'static [ModelExtension] = &[
         Self::TaskChunking,
         Self::RedactedEnvVars,
@@ -498,6 +551,7 @@ impl ModelExtension {
             Self::FeatureBundle1 => "FEATURE_BUNDLE_1",
             Self::Expr => "EXPR",
             Self::WrapActions => "WRAP_ACTIONS",
+            Self::EnvParams => "ENV_PARAMS",
         }
     }
 }
@@ -512,6 +566,54 @@ impl std::str::FromStr for ModelExtension {
             "EXPR" => Ok(Self::Expr),
             "WRAP_ACTIONS" => Ok(Self::WrapActions),
             _ => Err(format!("Unknown extension: {s}")),
+        }
+    }
+}
+
+impl ModelProfile {
+    /// The profile a template document declares: the revision of its
+    /// `specificationVersion` and the extensions its `extensions` list
+    /// names ([`ModelExtension::from_listed_name`]), skipping names it does
+    /// not know. A Job Template and an Environment Template build their
+    /// profiles here (`JobTemplate::profile`, `EnvironmentTemplate::profile`).
+    /// A decoded template has a known version; an unknown one falls back
+    /// to the first revision.
+    ///
+    /// The profile is what the document says, not what its decoder
+    /// accepted: a template that lists `ENV_PARAMS` and was deserialized
+    /// directly, without `decode_*` and so without
+    /// [`CallerLimits::accept_unreleased_env_params`], has
+    /// [`ModelExtension::EnvParams`] in its profile, so `create_job` needs a
+    /// context that enables `ENV_PARAMS` for it. Such a template was not
+    /// validated either, so nothing protects it from other unvalidated input.
+    pub(crate) fn of_document<'a>(
+        specification_version: &str,
+        extensions: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        use std::str::FromStr;
+        let revision = TemplateSpecificationVersion::from_str(specification_version)
+            .map(|v| v.revision())
+            .unwrap_or(SpecificationRevision::V2023_09);
+        let exts = extensions
+            .into_iter()
+            .filter_map(ModelExtension::from_listed_name)
+            .collect();
+        Self::new(revision).with_extensions(exts)
+    }
+}
+
+impl ModelExtension {
+    /// The extension a template's `extensions` list names with `name`:
+    /// every name [`FromStr`](std::str::FromStr) parses, and `ENV_PARAMS`,
+    /// which only decoding with
+    /// [`CallerLimits::accept_unreleased_env_params`] accepts. Decoding
+    /// rejects any other document that lists `ENV_PARAMS`, so a decoded
+    /// template's profile can include [`EnvParams`](Self::EnvParams) only
+    /// when the caller opted in.
+    pub(crate) fn from_listed_name(name: &str) -> Option<Self> {
+        match name {
+            "ENV_PARAMS" => Some(Self::EnvParams),
+            _ => name.parse().ok(),
         }
     }
 }
@@ -539,6 +641,28 @@ pub struct CallerLimits {
     /// Maximum number of environments (job + all step environments combined)
     /// in a job template.
     pub max_env_count: Option<usize>,
+    /// Maximum number of `environment:` entries (`ENV_PARAMS`) in one
+    /// Step's `dependencies`. Template Schemas §3 sets no maximum on
+    /// `dependencies` but lets an implementation constrain it.
+    ///
+    /// Any value is accepted, including one below the 50 entries that §3
+    /// item 4 requires an implementation that constrains `dependencies` to
+    /// accept.
+    ///
+    /// Every entry with an `environment` key counts as written,
+    /// whatever its `enableIf` or `required`: a disabled entry counts
+    /// (whether `enableIf` is `false` or an expression), and so does a
+    /// `required: false` entry that names no Environment, and so does an
+    /// entry that also has another form, or one in a document that does not
+    /// list `ENV_PARAMS`, beside the error for it. `dependsOn` and `step`
+    /// entries do not count. Checked per Step at template validation, where
+    /// the count is literal, and reported at the Step's `dependencies` path.
+    /// Job creation does not check it again, since Job Parameter values do
+    /// not change how many entries a Step has, so set it in the limits
+    /// passed to template decoding: setting it only on a later stage's
+    /// context has no effect, as for [`max_step_count`](Self::max_step_count)
+    /// and [`max_env_count`](Self::max_env_count).
+    pub max_step_environment_entries: Option<usize>,
     /// Maximum total task count across all steps in a job template.
     /// Checked after parameter space ranges are resolved in `create_job`.
     pub max_task_count: Option<u64>,
@@ -585,6 +709,15 @@ pub struct CallerLimits {
     /// ([`openjd_expr::DEFAULT_OPERATION_LIMIT`], 10 million). Applied at
     /// the same stages as [`max_eval_memory_bytes`](Self::max_eval_memory_bytes).
     pub max_eval_operations: Option<usize>,
+    /// Accept a template that lists `ENV_PARAMS` (RFC 0010), whose support
+    /// is not complete. Not a limit: an opt-in for this crate's own tests,
+    /// which may change or go away in any release. With the default
+    /// `false`, decoding reports `ENV_PARAMS` as an unsupported extension
+    /// name, as for an unknown one, even when `supported_extensions` lists
+    /// it. With `true`, `ENV_PARAMS` is accepted when `supported_extensions`
+    /// lists it.
+    #[doc(hidden)]
+    pub accept_unreleased_env_params: bool,
 }
 
 /// Model-side profile: the specification revision plus the set of
@@ -684,8 +817,10 @@ impl ModelProfile {
     ///
     /// The `host_context` argument is a caller responsibility because
     /// the model has no opinion on it — template validation uses
-    /// [`HostContext::Unresolved`](openjd_expr::HostContext::Unresolved),
-    /// runtime session work uses
+    /// [`HostContext::Unresolved`](openjd_expr::HostContext::Unresolved)
+    /// for host-scope (SESSION/TASK) fields, where it also leaves literal
+    /// paths unresolved because the worker's path format isn't known, and
+    /// `HostContext::None` for TEMPLATE-scope fields; runtime session work uses
     /// [`HostContext::WithRules`](openjd_expr::HostContext::WithRules),
     /// and pure-template work (e.g. resolving the job name) uses
     /// [`HostContext::None`](openjd_expr::HostContext::None).
@@ -928,11 +1063,11 @@ mod tests {
         assert_eq!(JobParameterType::Path.expr_type(), ExprType::PATH);
         assert_eq!(
             JobParameterType::ListInt.expr_type(),
-            ExprType::list(ExprType::INT)
+            ExprType::list(ExprType::INT).unwrap()
         );
         assert_eq!(
             JobParameterType::ListListInt.expr_type(),
-            ExprType::list(ExprType::list(ExprType::INT))
+            ExprType::list(ExprType::list(ExprType::INT).unwrap()).unwrap()
         );
     }
 
@@ -951,6 +1086,35 @@ mod tests {
         TaskParameterType::Path,
         TaskParameterType::ChunkInt,
     ];
+
+    /// The type of `Task.Param.<name>` and `Task.RawParam.<name>` for each
+    /// task parameter type, as Expression Language "Task Parameter Types"
+    /// gives it, with a PATH's raw value a string. Template validation, job
+    /// creation and the session all take these types from `expr_type` and
+    /// `raw_expr_type`.
+    #[test]
+    fn test_task_param_symbol_types() {
+        let want = [
+            (TaskParameterType::Int, ExprType::INT, ExprType::INT),
+            (TaskParameterType::Float, ExprType::FLOAT, ExprType::FLOAT),
+            (
+                TaskParameterType::String,
+                ExprType::STRING,
+                ExprType::STRING,
+            ),
+            (TaskParameterType::Path, ExprType::PATH, ExprType::STRING),
+            (
+                TaskParameterType::ChunkInt,
+                ExprType::RANGE_EXPR,
+                ExprType::RANGE_EXPR,
+            ),
+        ];
+        assert_eq!(want.len(), ALL_TASK_PARAM_TYPES.len());
+        for (t, param, raw) in want {
+            assert_eq!(t.expr_type(), param, "Task.Param type for {t}");
+            assert_eq!(t.raw_expr_type(), raw, "Task.RawParam type for {t}");
+        }
+    }
 
     #[test]
     fn test_task_param_type_roundtrip() {

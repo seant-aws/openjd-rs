@@ -1663,3 +1663,194 @@ fn path_param_maxlength_uses_chars_not_bytes() {
         "10-character path '/tmp/héllo' should pass maxLength=10 (char count, not byte count)"
     );
 }
+
+#[test]
+fn path_param_check_constraints_rejects_by_char_count() {
+    let v = yaml_val(
+        r#"{
+        "specificationVersion": "jobtemplate-2023-09",
+        "name": "Test",
+        "parameterDefinitions": [{
+            "name": "Dir",
+            "type": "PATH",
+            "minLength": 9,
+            "maxLength": 10
+        }],
+        "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "run"}}}}]
+    }"#,
+    );
+    let jt = decode_job_template(v, None, &CallerLimits::default()).unwrap();
+    let param = &jt.parameter_definitions.as_ref().unwrap()[0];
+    let path = |s: &str| openjd_expr::ExprValue::new_path(s.to_string(), PathFormat::Posix);
+
+    // "/tmp/ééé" is 8 chars but 11 bytes.
+    let err = param.check_constraints(&path("/tmp/ééé")).unwrap_err();
+    assert_eq!(
+        err,
+        "Parameter 'Dir': value length 8 is less than minimum 9"
+    );
+    // "/tmp/hééééé" is 11 chars but 16 bytes.
+    let err = param.check_constraints(&path("/tmp/hééééé")).unwrap_err();
+    assert_eq!(err, "Parameter 'Dir': value length 11 exceeds maximum 10");
+}
+
+// ══════════════════════════════════════════════════════════════
+// INT/FLOAT check_constraints on a numeric string (Template Schemas §7.5)
+// ══════════════════════════════════════════════════════════════
+
+#[test]
+fn numeric_param_check_constraints_ignores_white_space_around_the_number() {
+    let v = yaml_val(
+        r#"{
+        "specificationVersion": "jobtemplate-2023-09",
+        "name": "Test",
+        "parameterDefinitions": [
+            {"name": "I", "type": "INT", "minValue": 1, "maxValue": 9},
+            {"name": "F", "type": "FLOAT", "minValue": 0.5, "maxValue": 9.5}
+        ],
+        "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "run"}}}}]
+    }"#,
+    );
+    let jt = decode_job_template(v, None, &CallerLimits::default()).unwrap();
+    let params = jt.parameter_definitions.as_ref().unwrap();
+    let check = |i: usize, s: &str| {
+        params[i].check_constraints(&openjd_expr::ExprValue::String(s.to_string()))
+    };
+    for value in [" 7 ", "\t7\n", "\u{a0}7\u{3000}"] {
+        check(0, value).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+        check(1, &value.replace('7', "2.5")).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+    }
+    assert_eq!(
+        check(0, " 10 ").unwrap_err(),
+        "Parameter 'I': value 10 exceeds maximum 9"
+    );
+    assert_eq!(
+        check(1, " 0.25 ").unwrap_err(),
+        "Parameter 'F': value 0.25 is less than minimum 0.5"
+    );
+    // White space inside the number, and U+200B and U+001C, which are not
+    // white space.
+    // The message quotes the value as given, with its white space.
+    for value in ["1 0", "\u{200b}7", "\u{1c}7", " 7x\t"] {
+        assert_eq!(
+            check(0, value).unwrap_err(),
+            format!("Parameter 'I': value '{value}' is not a valid integer")
+        );
+        assert_eq!(
+            check(1, value).unwrap_err(),
+            format!("Parameter 'F': value '{value}' is not a valid float")
+        );
+    }
+}
+
+#[test]
+fn numeric_param_template_strings_keep_their_text_without_white_space() {
+    // A FLOAT `default` written as a string keeps the text it was written
+    // with, minus the white space around it (Template Schemas §7.5), as a
+    // submitted value does. An INT default keeps only its value.
+    let v = yaml_val(
+        "{\"specificationVersion\": \"jobtemplate-2023-09\", \"name\": \"Test\",
+         \"parameterDefinitions\": [
+             {\"name\": \"F\", \"type\": \"FLOAT\", \"default\": \"  2.50\\t\", \"minValue\": \"\\u3000 0.50\"},
+             {\"name\": \"I\", \"type\": \"INT\", \"default\": \" 007\\n\"}
+         ],
+         \"steps\": [{\"name\": \"S\", \"script\": {\"actions\": {\"onRun\": {\"command\": \"run\"}}}}]}",
+    );
+    let jt = decode_job_template(v, None, &CallerLimits::default()).unwrap();
+    let params = jt.parameter_definitions.as_ref().unwrap();
+    match (&params[0], &params[1]) {
+        (
+            openjd_model::template::JobParameterDefinition::FLOAT(f),
+            openjd_model::template::JobParameterDefinition::INT(i),
+        ) => {
+            let default = f.default.as_ref().unwrap();
+            assert_eq!((default.0, default.1.as_deref()), (2.5, Some("2.50")));
+            let min = f.min_value.as_ref().unwrap();
+            assert_eq!((min.0, min.1.as_deref()), (0.5, Some("0.50")));
+            assert_eq!(i.default.as_ref().unwrap().0, 7);
+        }
+        other => panic!("unexpected definitions {other:?}"),
+    }
+}
+
+// ══════════════════════════════════════════════════════════════
+// STRING/PATH minLength/maxLength count characters at preprocess
+// ══════════════════════════════════════════════════════════════
+
+fn preprocess(
+    param_json: &str,
+    inputs: &[(&str, &str)],
+) -> Result<openjd_model::JobParameterValues, openjd_model::ModelError> {
+    let jt = decode_job_template(
+        yaml_val(&job_with_param(param_json)),
+        None,
+        &CallerLimits::default(),
+    )
+    .expect("template should decode");
+    let input_values: openjd_model::JobParameterInputValues = inputs
+        .iter()
+        .map(|(k, v)| (k.to_string(), openjd_expr::ExprValue::String(v.to_string())))
+        .collect();
+    let dir = if cfg!(windows) { "C:\\tmp" } else { "/tmp" };
+    openjd_model::preprocess_job_parameters(
+        &jt,
+        &input_values,
+        &[],
+        &openjd_model::PathParameterOptions::new(dir, dir),
+    )
+}
+
+#[test]
+fn preprocess_string_default_max_length_counts_chars() {
+    // "ééé" is 3 characters but 6 UTF-8 bytes.
+    preprocess(
+        r#"{"name": "Foo", "type": "STRING", "maxLength": 3, "default": "ééé"}"#,
+        &[],
+    )
+    .expect("3-char default must satisfy maxLength 3");
+}
+
+#[test]
+fn preprocess_string_value_min_length_counts_chars() {
+    // "éé" is 2 characters but 4 UTF-8 bytes.
+    let err = preprocess(
+        r#"{"name": "Foo", "type": "STRING", "minLength": 3}"#,
+        &[("Foo", "éé")],
+    )
+    .expect_err("2-char value must fail minLength 3");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Parameter 'Foo': value length 2 is less than minimum 3"),
+        "Got:\n{msg}"
+    );
+}
+
+#[test]
+fn preprocess_string_value_max_length_counts_chars() {
+    let err = preprocess(
+        r#"{"name": "Foo", "type": "STRING", "maxLength": 3}"#,
+        &[("Foo", "éééé")],
+    )
+    .expect_err("4-char value must fail maxLength 3");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Parameter 'Foo': value length 4 exceeds maximum 3"),
+        "Got:\n{msg}"
+    );
+}
+
+#[test]
+fn preprocess_path_value_max_length_counts_chars() {
+    let value = if cfg!(windows) {
+        "C:\\tmp\\ééé"
+    } else {
+        "/tmp/ééé"
+    };
+    let max = value.chars().count();
+    assert!(value.len() > max, "test value must be multi-byte");
+    preprocess(
+        &format!(r#"{{"name": "Foo", "type": "PATH", "maxLength": {max}}}"#),
+        &[("Foo", value)],
+    )
+    .expect("path within maxLength characters must pass");
+}

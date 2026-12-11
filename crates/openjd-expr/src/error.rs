@@ -56,11 +56,16 @@ pub enum ExpressionErrorKind {
     IndexOutOfBounds { message: String },
 
     /// Expression memory usage exceeded the configured limit.
-    #[error("Expression memory usage ({used} bytes) exceeded limit ({limit} bytes)")]
+    ///
+    /// `used` saturates at `usize::MAX`; the message then reads "at least".
+    #[error("Expression memory usage ({} bytes) exceeded limit ({limit} bytes)", saturated_count(*.used))]
     MemoryLimitExceeded { used: usize, limit: usize },
 
     /// Expression operation count exceeded the configured limit.
-    #[error("Expression operation count ({count}) exceeded limit ({limit})")]
+    ///
+    /// `count` saturates at `usize::MAX` (on a 32-bit target, any charge of
+    /// 2^32 or more); the message then reads "at least".
+    #[error("Expression operation count ({}) exceeded limit ({limit})", saturated_count(*.count))]
     OperationLimitExceeded { count: usize, limit: usize },
 
     /// Expression AST nesting depth exceeded the configured limit.
@@ -71,6 +76,21 @@ pub enum ExpressionErrorKind {
     /// The limit is [`MAX_EXPRESSION_DEPTH`](crate::MAX_EXPRESSION_DEPTH).
     #[error("Expression nesting depth ({depth}) exceeded limit ({limit})")]
     ExpressionTooDeep { depth: usize, limit: usize },
+
+    /// Building an [`ExprType`](crate::ExprType) would have made it deeper
+    /// than [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH), as that constant
+    /// defines depth.
+    ///
+    /// Returned by the `ExprType` constructors and by every operation that
+    /// builds a type from other types (substitution, unions, list types),
+    /// so that no type is ever deep enough for a recursive walk over it to
+    /// overflow the stack. Like a budget error, static typing never absorbs
+    /// it in a branch a run might skip.
+    #[error("Type nesting depth exceeded limit ({limit})")]
+    TypeTooDeep {
+        /// The limit, [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH).
+        limit: usize,
+    },
 
     /// A Python syntax feature that is not supported in the expression language.
     #[error("{feature}")]
@@ -208,6 +228,61 @@ impl ExpressionError {
         }
     }
 
+    /// Whether this error does not depend on the values a run has, so
+    /// static type checking reports it even when it comes from a part of an
+    /// expression that a run may skip, such as a branch of a conditional
+    /// whose condition is unresolved. It is true for a name that resolves
+    /// nowhere (an undefined symbol, an unknown function, or a method or
+    /// property that no type has; Expression Language, "Names that Resolve
+    /// Nowhere"), and for the evaluator's own limits: an exceeded budget and
+    /// a type deeper than [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH), directly
+    /// or in a compound error's sub-errors: the budget was spent in this
+    /// evaluation, the part has no type, and every run that evaluates the
+    /// part fails on the name.
+    /// Any other error there is absorbed, since a run that skips the part
+    /// succeeds.
+    #[must_use]
+    pub fn is_independent_of_values(&self) -> bool {
+        self.contains_kind(&|k| {
+            matches!(
+                k,
+                ExpressionErrorKind::UndefinedVariable { .. }
+                    | ExpressionErrorKind::UnknownFunction { .. }
+                    | ExpressionErrorKind::UnknownMember { .. }
+            )
+        }) || self.contains_budget_error()
+    }
+
+    /// Whether this error is, or contains through compound sub-errors, a
+    /// budget exceedance or a type deeper than
+    /// [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH). A value error may not
+    /// matter at run time, but the memory and operations were spent in
+    /// this evaluation either way, so the evaluator never absorbs or
+    /// rewrites a budget error. A type too deep is a limit of the type
+    /// system rather than of any run: the sub-expression has no type, so
+    /// absorbing it would type the construct from its other parts and
+    /// claim a type that a run can contradict.
+    ///
+    /// Deliberately coarse: when a compound error contains a budget
+    /// exceedance among value sub-errors, the whole compound propagates
+    /// unchanged rather than being trimmed to just the budget error, so
+    /// the caller sees the full diagnostic context of the failing branch.
+    pub(crate) fn contains_budget_error(&self) -> bool {
+        self.contains_kind(&|k| {
+            matches!(
+                k,
+                ExpressionErrorKind::MemoryLimitExceeded { .. }
+                    | ExpressionErrorKind::OperationLimitExceeded { .. }
+                    | ExpressionErrorKind::TypeTooDeep { .. }
+            )
+        })
+    }
+
+    /// Whether this error's kind, or a sub-error's at any depth, satisfies `f`.
+    fn contains_kind(&self, f: &dyn Fn(&ExpressionErrorKind) -> bool) -> bool {
+        f(self.kind()) || self.sub_errors().iter().any(|e| e.contains_kind(f))
+    }
+
     /// Attach sub-errors (consumes and returns self for chaining).
     pub fn with_sub_errors(mut self, sub_errors: Vec<ExpressionError>) -> Self {
         if !sub_errors.is_empty() {
@@ -324,12 +399,6 @@ impl fmt::Display for ExpressionError {
             self.inner.end_col_offset,
         ) {
             let is_multiline = expr.contains('\n');
-            // For multi-line, the parser wraps in parens shifting offsets by 1
-            let (col, end_col) = if is_multiline {
-                (col.saturating_sub(1), end_col.saturating_sub(1))
-            } else {
-                (col, end_col)
-            };
 
             // Find the line containing col_offset and adjust to line-relative offsets
             let (expr_line, line_col, line_end_col) = if is_multiline {
@@ -370,6 +439,16 @@ impl fmt::Display for ExpressionError {
 impl std::error::Error for ExpressionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.inner.kind)
+    }
+}
+
+/// A budget counter for an error message: `usize::MAX` means the counter
+/// saturated, so the true count is at least that.
+fn saturated_count(n: usize) -> String {
+    if n == usize::MAX {
+        format!("at least {n}")
+    } else {
+        n.to_string()
     }
 }
 
@@ -427,7 +506,7 @@ fn compute_caret_offset(expr: &str, node: &ruff_python_ast::Expr) -> usize {
             let mut i = right_start.saturating_sub(1);
             while i > left_end
                 && i < bytes.len()
-                && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'(')
+                && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'(')
             {
                 i -= 1;
             }

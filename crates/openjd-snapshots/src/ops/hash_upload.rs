@@ -202,7 +202,7 @@ async fn hash_upload_manifest<P: Clone + Send + Sync, K: Clone + Send + Sync>(
     struct WorkItem {
         index: usize,
         path: String,
-        mtime: u64,
+        mtime: i64,
         use_chunks: bool,
         file_size: u64,
     }
@@ -215,7 +215,7 @@ async fn hash_upload_manifest<P: Clone + Send + Sync, K: Clone + Send + Sync>(
         }
         let file_size = file.size.unwrap_or(0);
         stats.total_files += 1;
-        stats.total_bytes += file_size;
+        stats.total_bytes = stats.total_bytes.saturating_add(file_size);
         let use_chunks =
             chunk_size > 0 && chunk_size != WHOLE_FILE_CHUNK_SIZE && file_size as i64 > chunk_size;
         work_items.push(WorkItem {
@@ -447,11 +447,15 @@ async fn hash_upload_manifest<P: Clone + Send + Sync, K: Clone + Send + Sync>(
     stats.total_time = start_time.elapsed().as_secs_f64();
     {
         let mut rc = rate_calc.lock().unwrap();
-        stats.rate = rc.update(stats.total_time, stats.hashed_bytes + stats.skipped_bytes);
+        stats.rate = rc.update(
+            stats.total_time,
+            stats.hashed_bytes.saturating_add(stats.skipped_bytes),
+        );
     }
     if stats.total_bytes > 0 {
-        stats.progress =
-            ((stats.hashed_bytes + stats.skipped_bytes) as f64 / stats.total_bytes as f64) * 100.0;
+        stats.progress = ((stats.hashed_bytes.saturating_add(stats.skipped_bytes)) as f64
+            / stats.total_bytes as f64)
+            * 100.0;
     }
 
     let unit = if chunk_size <= 0 { "files" } else { "chunks" };
@@ -490,13 +494,13 @@ fn update_progress(
     match fr {
         FileResult::Whole { size, uploaded, .. } => {
             s.hashed_files += 1;
-            s.hashed_bytes += size;
+            s.hashed_bytes = s.hashed_bytes.saturating_add(*size);
             if *uploaded {
                 s.uploaded_files += 1;
-                s.uploaded_bytes += size;
+                s.uploaded_bytes = s.uploaded_bytes.saturating_add(*size);
             } else {
                 s.skipped_files += 1;
-                s.skipped_bytes += size;
+                s.skipped_bytes = s.skipped_bytes.saturating_add(*size);
             }
         }
         FileResult::Chunked {
@@ -505,24 +509,26 @@ fn update_progress(
             ..
         } => {
             s.hashed_files += 1;
-            s.hashed_bytes += hashed_bytes;
+            s.hashed_bytes = s.hashed_bytes.saturating_add(*hashed_bytes);
             if *uploaded {
                 s.uploaded_files += 1;
             }
         }
         FileResult::Skipped { size, .. } => {
             s.skipped_files += 1;
-            s.skipped_bytes += size;
+            s.skipped_bytes = s.skipped_bytes.saturating_add(*size);
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
     s.total_time = elapsed;
     {
         let mut rc = rate_calc.lock().unwrap();
-        s.rate = rc.update(elapsed, s.hashed_bytes + s.skipped_bytes);
+        s.rate = rc.update(elapsed, s.hashed_bytes.saturating_add(s.skipped_bytes));
     }
     if s.total_bytes > 0 {
-        s.progress = ((s.hashed_bytes + s.skipped_bytes) as f64 / s.total_bytes as f64) * 100.0;
+        s.progress = ((s.hashed_bytes.saturating_add(s.skipped_bytes)) as f64
+            / s.total_bytes as f64)
+            * 100.0;
     }
     if let Some(ref cb) = on_progress {
         if !cb(&s) {
@@ -793,19 +799,13 @@ mod tests {
     use crate::hash::HashAlgorithm;
     use crate::manifest::{AbsManifest, AbsSnapshot, AbsSnapshotDiff, FileEntry, Manifest};
     use crate::DEFAULT_FILE_CHUNK_SIZE;
-    use std::time::UNIX_EPOCH;
     use tempfile::TempDir;
 
-    fn make_test_file(dir: &Path, name: &str, content: &[u8]) -> (String, u64) {
+    fn make_test_file(dir: &Path, name: &str, content: &[u8]) -> (String, i64) {
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
         let meta = std::fs::metadata(&p).unwrap();
-        let mtime = meta
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros() as u64;
+        let mtime = crate::mtime::manifest_mtime_from_fs_metadata(&meta, &p).unwrap();
         (p.to_string_lossy().into_owned(), mtime)
     }
 
@@ -969,12 +969,7 @@ mod tests {
         let data = vec![42u8; 1024];
         std::fs::write(&file_path, &data).unwrap();
         let meta = std::fs::metadata(&file_path).unwrap();
-        let mtime = meta
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros() as u64;
+        let mtime = crate::mtime::manifest_mtime_from_fs_metadata(&meta, &file_path).unwrap();
 
         let cache_dir = TempDir::new().unwrap();
         let chunk_size = 256i64;

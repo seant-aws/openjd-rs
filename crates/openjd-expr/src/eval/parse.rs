@@ -57,97 +57,189 @@ const PYTHON_KEYWORDS: &[&str] = &[
     "with", "yield",
 ];
 
-/// Generate a same-length replacement identifier that doesn't appear in the source.
-fn make_replacement(keyword: &str, source: &str) -> String {
-    // Use a deterministic scheme: prefix with underscores to match length
-    // e.g., "if" → "xf", "def" → "xef", "else" → "xlse"
-    // If that collides, try incrementing the first char
+/// Characters a placeholder may start with, and characters it may continue
+/// with: ASCII only, so a placeholder has the keyword's byte length.
+const PLACEHOLDER_START: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+const PLACEHOLDER_CONTINUE: &[u8] =
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+
+/// Choose a placeholder for `keyword`: an ASCII identifier of the same byte
+/// length that is not a Python keyword and not in `used`. Returns `None` only
+/// when every such identifier is taken.
+///
+/// The first choice replaces the keyword's first character, trying `a` to
+/// `z`: `if` becomes `af`, `def` becomes `aef`, and `is` becomes `bs` (`as`
+/// is a keyword). When all 26 are taken, every identifier of that length is
+/// tried in order. Each candidate costs one set lookup, and at most
+/// `used.len()` of them are taken and `PYTHON_KEYWORDS.len()` are keywords,
+/// so the wider search stops within one more candidate than that. Running out needs
+/// every two-character identifier (about 3,300) in one expression, so only
+/// the two-letter keywords can ever reach it.
+fn make_replacement(keyword: &str, used: &HashSet<String>) -> Option<String> {
+    let free = |candidate: &str| !used.contains(candidate) && !PYTHON_KEYWORDS.contains(&candidate);
+    let tail = &keyword[1..];
+    if let Some(first) = (b'a'..=b'z')
+        .map(|c| format!("{}{tail}", c as char))
+        .find(|candidate| free(candidate))
+    {
+        return Some(first);
+    }
+    // Every identifier of this length, as an odometer over the digits of
+    // `index`: position 0 counts through PLACEHOLDER_START, the rest through
+    // PLACEHOLDER_CONTINUE.
     let len = keyword.len();
-    for prefix in b'a'..=b'z' {
-        let mut replacement = String::with_capacity(len);
-        replacement.push(prefix as char);
-        for (_i, c) in keyword.chars().enumerate().skip(1) {
-            // Use the original chars but shifted, to maintain length
-            replacement.push(if c.is_alphabetic() { c } else { 'x' });
+    let mut index = vec![0usize; len];
+    loop {
+        let candidate: String = index
+            .iter()
+            .enumerate()
+            .map(|(pos, &i)| {
+                let alphabet = if pos == 0 {
+                    PLACEHOLDER_START
+                } else {
+                    PLACEHOLDER_CONTINUE
+                };
+                alphabet[i] as char
+            })
+            .collect();
+        if free(&candidate) {
+            return Some(candidate);
         }
-        if replacement.len() == len
-            && !source.contains(&replacement)
-            && !PYTHON_KEYWORDS.contains(&replacement.as_str())
-        {
-            return replacement;
+        // Advance the last position, carrying into earlier ones.
+        let mut pos = len;
+        loop {
+            if pos == 0 {
+                return None;
+            }
+            pos -= 1;
+            let base = if pos == 0 {
+                PLACEHOLDER_START.len()
+            } else {
+                PLACEHOLDER_CONTINUE.len()
+            };
+            index[pos] += 1;
+            if index[pos] < base {
+                break;
+            }
+            index[pos] = 0;
         }
     }
-    // Fallback: all x's
-    "x".repeat(len)
 }
 
-/// Rewrite the contextual keyword at `kw_start` (a byte offset into `source`,
-/// taken from the parser's error location) to a same-length placeholder,
-/// recording the mapping in `renames`. Returns whether anything was rewritten.
+/// Rename every contextual keyword in `source` — a Python keyword used as
+/// an attribute name, as in `Param.if` — to a same-length placeholder
+/// identifier, recording each mapping in `renames`, and return the renamed
+/// text. Same-length placeholders keep every offset in the text unchanged.
 ///
-/// Renames only an attribute name: the token must be immediately preceded by
-/// `.` and be exactly a Python keyword. Both conditions are checked against the
-/// one position the parser objected to, never searched for elsewhere in
-/// `source`, which is what keeps keyword-like text inside string literals from
-/// being rewritten.
+/// The text is tokenized once with the parser's own lexer, in the same
+/// `mode` the parser will use. A keyword token is renamed when it is exactly
+/// a Python keyword and directly follows a `.` token, with nothing between
+/// them. The lexer marks string literals, so keyword-like text inside a
+/// literal (`'a.class'`) is never rewritten. This is one linear pass; the
+/// earlier approach re-parsed the whole expression once per keyword, which
+/// was quadratic (64 KB of `a.if.if...` took 89 s, #489).
 ///
-/// All offsets here are byte offsets. The token is delimited by scanning to the
-/// first non-identifier character rather than by assuming a keyword's length,
-/// so `.assert` is not mistaken for `.as` followed by junk, and a multi-byte
-/// character after the keyword cannot desynchronize the comparison.
-fn rename_keyword_at(
-    source: &mut String,
-    kw_start: usize,
+/// The evaluator maps a placeholder back wherever it appears as a name, so a
+/// placeholder must differ from every name in the parsed expression. The
+/// same pass therefore collects each identifier and keyword token as the
+/// parser will see it: the parser NFKC-normalizes non-ASCII identifiers, so
+/// fullwidth `ｂｓ` and the ligature `ﬀ` are the names `bs` and `ff`. The
+/// raw text alone doesn't show those. Placeholders are chosen against that
+/// set, and each one joins it, so different keywords get different
+/// placeholders. Repeated accesses (`A.class + B.class`) share one entry.
+///
+/// Fails only when no identifier of a keyword's length is free (see
+/// [`make_replacement`]).
+fn rename_contextual_keywords(
+    source: &str,
+    mode: ruff_python_parser::Mode,
     renames: &mut HashMap<String, String>,
-) -> bool {
-    // Range-guard the offset rather than trusting it: because the multi-line
-    // wrap is undone by subtracting one, the parser reporting an error at the
-    // closing paren yields an offset one past the end of `source`.
-    if kw_start == 0 || kw_start >= source.len() {
-        return false;
+) -> Result<String, ExpressionError> {
+    use ruff_python_ast::token::TokenKind;
+    use unicode_normalization::UnicodeNormalization;
+
+    // Collect the ranges first: the lexer borrows `source`.
+    let mut keyword_ranges = Vec::new();
+    let mut name_tokens = Vec::new();
+    let mut lexer = ruff_python_parser::lexer::lex(source, mode);
+    let mut prev_dot_end = None;
+    loop {
+        let kind = lexer.next_token();
+        if kind == TokenKind::EndOfFile {
+            break;
+        }
+        let range = lexer.current_range();
+        if kind == TokenKind::Identifier || kind.is_keyword() {
+            let non_ascii = lexer.current_flags().is_non_ascii_identifier();
+            name_tokens.push((range, non_ascii));
+        }
+        if kind.is_keyword() && prev_dot_end == Some(range.start()) {
+            let token = &source[range];
+            if PYTHON_KEYWORDS.contains(&token) {
+                keyword_ranges.push(range);
+            }
+        }
+        prev_dot_end = (kind == TokenKind::Dot).then(|| range.end());
     }
-    // Attribute access only — the keyword must directly follow a '.'.
-    if source.as_bytes()[kw_start - 1] != b'.' {
-        return false;
+    if keyword_ranges.is_empty() {
+        return Ok(source.to_string());
     }
-    // No char-boundary check is needed for the slicing below: it is only
-    // reached once the preceding byte is an ASCII '.', and the byte after a
-    // complete ASCII character is always a char boundary.
-    let tail = &source[kw_start..];
-    let token_len = tail
-        .find(|c: char| !c.is_alphanumeric() && c != '_')
-        .unwrap_or(tail.len());
-    let token = &tail[..token_len];
-    if !PYTHON_KEYWORDS.contains(&token) {
-        return false;
+
+    let mut used: HashSet<String> = name_tokens
+        .into_iter()
+        .map(|(range, non_ascii)| {
+            let text = &source[range];
+            if non_ascii {
+                // Same crate and normalization as ruff_python_parser, so the two
+                // can't disagree.
+                text.nfkc().collect()
+            } else {
+                text.to_string()
+            }
+        })
+        .collect();
+    let mut renamed = source.to_string();
+    for range in keyword_ranges {
+        let token = &source[range];
+        let existing = renames
+            .iter()
+            .find(|(_, original)| original.as_str() == token)
+            .map(|(placeholder, _)| placeholder.clone());
+        let replacement = match existing {
+            Some(placeholder) => placeholder,
+            None => {
+                let placeholder = make_replacement(token, &used).ok_or_else(|| {
+                    ExpressionError::new(format!(
+                        "Cannot parse the attribute '{token}': the expression uses nearly \
+                         every {}-character name, so the keyword can't be renamed for parsing",
+                        token.len()
+                    ))
+                    .with_span(
+                        source,
+                        range.start().to_usize(),
+                        range.end().to_usize(),
+                    )
+                })?;
+                used.insert(placeholder.clone());
+                renames.insert(placeholder.clone(), token.to_string());
+                placeholder
+            }
+        };
+        debug_assert_eq!(replacement.len(), token.len());
+        renamed.replace_range(
+            range.start().to_usize()..range.end().to_usize(),
+            &replacement,
+        );
     }
-    // Reuse the placeholder already chosen for this keyword, so that repeated
-    // accesses (`A.class + B.class`) map back through a single rename entry.
-    let replacement = renames
-        .iter()
-        .find(|(_, original)| original.as_str() == token)
-        .map(|(placeholder, _)| placeholder.clone())
-        .unwrap_or_else(|| {
-            let placeholder = make_replacement(token, source);
-            renames.insert(placeholder.clone(), token.to_string());
-            placeholder
-        });
-    // Same length, so every other offset in `source` is preserved and the next
-    // parse attempt reports positions that still line up with the original.
-    debug_assert_eq!(replacement.len(), token_len);
-    source.replace_range(kw_start..kw_start + token_len, &replacement);
-    true
+    Ok(renamed)
 }
 
 /// Parse a Python expression, handling contextual keywords (Python keywords
 /// used as attribute names after '.').
 ///
-/// Matches the Python implementation's approach:
-/// 1. Try to parse
-/// 2. On syntax error, find keyword after '.' at error position
-/// 3. Replace with same-length identifier (preserves error positions)
-/// 4. Retry
-/// 5. After success, record renames so evaluator can map back
+/// Like the Python implementation, keywords after `.` are renamed to
+/// same-length identifiers before parsing (preserving every offset), and the
+/// renames are recorded so the evaluator can map back.
 impl ParsedExpression {
     /// Parse an expression using the "latest" profile
     /// ([`ExprProfile::latest`]): the current revision with *every* known
@@ -199,16 +291,22 @@ impl ParsedExpression {
         }
 
         // Hard cap on parser input length. A recursive-descent parser can
-        // recurse at most once per input character; the 32 MB worker-thread
-        // stack comfortably handles inputs up to
-        // [`MAX_PARSE_INPUT_LEN`], but beyond that we would risk overflow
-        // even in the dedicated thread. Inputs exceeding this size are
-        // rejected without invoking the parser at all.
+        // recurse at most once per input character, so the cap bounds the
+        // stack the parser (growing its own with `stacker`) and the worker
+        // thread need, and the parser's work. Inputs exceeding this size are
+        // rejected without invoking the parser at all. On wasm32 the cap is
+        // much lower, because it is what bounds the engine's call stack (see
+        // `MAX_PARSE_INPUT_LEN`).
         if expr_str.len() > MAX_PARSE_INPUT_LEN {
             return Err(ExpressionError::new(format!(
-                "Expression source length ({} bytes) exceeds maximum allowed ({} bytes)",
+                "Expression source length ({} bytes) exceeds maximum allowed ({} bytes{})",
                 expr_str.len(),
-                MAX_PARSE_INPUT_LEN
+                MAX_PARSE_INPUT_LEN,
+                if cfg!(target_arch = "wasm32") {
+                    " in WebAssembly builds"
+                } else {
+                    ""
+                }
             )));
         }
 
@@ -220,7 +318,10 @@ impl ParsedExpression {
         // thread regardless of shape. The structural depth walker still
         // catches excessive AST depth that might arise from the parser's
         // own node-building patterns.
-        if expr_str.len() <= FAST_PATH_INPUT_LEN {
+        //
+        // wasm32 can't spawn threads, so every input parses on the current
+        // thread there. The wasm32 `MAX_PARSE_INPUT_LEN` keeps that safe.
+        if expr_str.len() <= FAST_PATH_INPUT_LEN || cfg!(target_arch = "wasm32") {
             return parse_inner(expr, expr_str, profile);
         }
 
@@ -323,6 +424,12 @@ impl ParsedExpression {
     /// If this expression is a simple dotted name (e.g. `Param.Name`),
     /// return it as a string. Returns `None` for anything more complex
     /// (arithmetic, function calls, subscripts, etc.).
+    ///
+    /// This reads the AST, which keeps no parentheses or comments, so
+    /// `(Param.Name)` also returns `Some("Param.Name")`. To check that an
+    /// interpolation is written as a bare reference, as a template without
+    /// the EXPR extension requires, use
+    /// [`FormatString::has_complex_expressions`](crate::FormatString::has_complex_expressions).
     pub fn as_name_lookup(&self) -> Option<&str> {
         if self.called_functions.is_empty()
             && self.local_bindings.is_empty()
@@ -504,7 +611,8 @@ fn build_symbol_name(expr: &ast::Expr, renames: &HashMap<String, String>) -> Opt
 pub const MAX_EXPRESSION_DEPTH: usize = 64;
 
 /// Input-length threshold below which [`ParsedExpression::new`] parses on
-/// the current thread instead of spawning a worker thread.
+/// the current thread instead of spawning a worker thread. On wasm32, which
+/// can't spawn threads, every input parses on the current thread.
 ///
 /// A recursive-descent parser cannot recurse more times than there are
 /// input characters to consume, and the ruff parser's empirical overflow
@@ -523,137 +631,337 @@ const FAST_PATH_INPUT_LEN: usize = 200;
 /// Maximum permitted source length (in bytes) for a single
 /// [`ParsedExpression`]. An absolute cap independent of any AST-shape
 /// analysis: the parser's recursive descent can recurse at most once per
-/// input byte, so bounding input length bounds worst-case stack use. Set
-/// to a value that leaves generous headroom in a debug-profile build on
-/// the parser worker thread (32 MB stack).
+/// input byte, so bounding input length bounds its worst-case stack use.
+/// It also bounds the parser's work: parse time is roughly linear in input
+/// length, except for unclosed nested f-strings, which are quadratic (about
+/// 0.5 s at this cap in a release build). See
+/// `tests/integration/test_parser_work_bound.rs`.
 ///
 /// Realistic template expressions are well under 1 KB; 64 KB is two
 /// orders of magnitude above that.
+///
+/// On wasm32 the cap is 512 bytes. wasm32 can't spawn the parser thread, so
+/// the parser runs on the caller's stack, and the parser's `stacker` feature
+/// can't help there: it moves only the shadow stack in linear memory, while
+/// each recursion level also takes a frame on the WebAssembly engine's own
+/// call stack, which nothing can grow. Overflowing that stack throws a JS
+/// `RangeError` out of the middle of the parse, which leaves the module's
+/// state inconsistent. Measured in Node.js 24 in a release build, the
+/// costliest 512-byte inputs (unclosed `{` or `(`) need about 600 KB of
+/// engine stack once the module is warmed up, which fits V8's default
+/// 984 KB with about 1.6 times to spare. See `specs/expr/parser.md` (Depth
+/// Limit, "wasm32").
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_PARSE_INPUT_LEN: usize = 64 * 1024;
+/// Maximum permitted source length (in bytes) for a single
+/// [`ParsedExpression`]: 512 bytes in a wasm32 build, where the parser runs
+/// on the caller's stack and the WebAssembly engine's call stack, which
+/// can't be grown, bounds how deep it can recurse. Other targets allow
+/// 64 KB. See `specs/expr/parser.md` (Depth Limit).
+#[cfg(target_arch = "wasm32")]
+pub const MAX_PARSE_INPUT_LEN: usize = 512;
 
 /// Stack size for the parser thread used when the source string is longer
-/// than [`FAST_PATH_INPUT_LEN`]. 32 MB is large enough to handle any input
-/// up to [`MAX_PARSE_INPUT_LEN`] even in debug builds, where each parser
-/// frame can be several KB. In release builds this leaves orders of
-/// magnitude of headroom; the allocation is a one-time reservation per
+/// than [`FAST_PATH_INPUT_LEN`]. On its own, 32 MB does not cover every
+/// input up to [`MAX_PARSE_INPUT_LEN`]: the parser recurses once per nested
+/// bracket or prefix operator, and 64 KB of `-` overflows it even in a
+/// release build. The parser's `stacker` feature (enabled in `Cargo.toml`)
+/// grows the stack on the heap past that point. The 32 MB also covers this
+/// crate's own AST walkers. The allocation is a one-time reservation per
 /// parse and is reclaimed when the thread ends.
 const PARSER_THREAD_STACK_SIZE: usize = 32 * 1024 * 1024;
 
-/// The actual parse loop: runs the ruff parser, handles the
-/// keyword-rename retry cycle, and wires up the resulting AST into a
-/// `ParsedExpression`. Factored out of [`ParsedExpression::new`] so it can
-/// be invoked either on the current thread (short inputs) or on a
-/// stack-enlarged worker thread (long inputs), without duplicating the
-/// loop body.
+/// The actual parse: renames contextual keywords, runs the ruff parser, and
+/// wires up the resulting AST into a `ParsedExpression`. Factored out of
+/// [`ParsedExpression::new`] so it can be invoked either on the current
+/// thread (short inputs) or on a stack-enlarged worker thread (long inputs),
+/// without duplicating the body.
+///
+/// Every step is linear in the source length: one lexer pass for the
+/// keyword renames, one parse, and AST walks bounded by
+/// [`MAX_EXPRESSION_DEPTH`]. In particular nothing re-parses the source per
+/// keyword or per error, which made `a.if.if...` quadratic (#489).
 fn parse_inner(
     raw: &str,
     expr_str: &str,
     profile: &ExprProfile,
 ) -> Result<ParsedExpression, ExpressionError> {
-    let mut source = expr_str.to_string();
+    // A multi-line expression is parsed as if it were inside parentheses,
+    // which gives it Python's implicit line continuation. The parser's
+    // parenthesized mode does this without adding a `(` to the text, so
+    // every offset it reports, in AST ranges and errors alike, is an offset
+    // into `expr_str` itself.
+    let mode = if expr_str.contains('\n') {
+        ruff_python_parser::Mode::ParenthesizedExpression
+    } else {
+        ruff_python_parser::Mode::Expression
+    };
+
     let mut keyword_renames: HashMap<String, String> = HashMap::new();
+    let source = rename_contextual_keywords(expr_str, mode, &mut keyword_renames)?;
 
-    // Wrap multi-line expressions in parentheses for implicit line continuation.
-    //
-    // NOTE: the wrap shifts every offset the parser reports — AST ranges and
-    // error locations alike — by +1 relative to the unwrapped expression text.
-    // There is no single place that undoes it; each consumer compensates on its
-    // own, and one of them does not compensate at all:
-    //
-    //   - `Display for ExpressionError` (error.rs:314) subtracts 1 from the
-    //     column when the expression contains a newline.
-    //   - `eval_number`'s float passthrough (evaluator.rs:508) subtracts a
-    //     shift derived the same way, before slicing the unwrapped source.
-    //   - the keyword retry below subtracts 1 from the parser's error offset.
-    //   - `compute_caret_offset` (error.rs:403) does NOT compensate. It indexes
-    //     `expr.as_bytes()` with raw, still-shifted AST offsets while `expr` is
-    //     the unwrapped source, so its backwards operator scan reads bytes one
-    //     position right of the intended ones. The BinOp arm is affected: the
-    //     caret for a multi-line `**` or `//` lands on the operator's second
-    //     character. The Attribute/Call/Subscript arms are unaffected because
-    //     they subtract two shifted offsets from each other, which cancels.
-    //
-    // Do not read this list as "handled". Centralizing the adjustment — record
-    // the shift on ParsedExpression at parse time, or normalize AST ranges once
-    // after a successful multi-line parse — would fix the caret defect and
-    // remove three copies of the same `- 1`, but it changes the diagnostic
-    // output of every multi-line BinOp error and so needs its own tests.
-    let is_multiline = source.contains('\n');
+    let parsed = match mode {
+        ruff_python_parser::Mode::ParenthesizedExpression => {
+            ruff_python_parser::parse_parenthesized_expression_range(
+                &source,
+                ruff_text_size::TextRange::up_to(ruff_text_size::TextSize::of(source.as_str())),
+            )
+        }
+        _ => ruff_python_parser::parse_expression(&source),
+    };
+    let mut expr_node = match parsed {
+        Ok(parsed) => parsed.into_expr(),
+        Err(e) => return Err(syntax_error(&e, expr_str)),
+    };
 
-    loop {
-        let to_parse = if is_multiline {
-            format!("({})", source)
-        } else {
-            source.clone()
-        };
+    // Structural validation (matches Python implementation)
+    validate_structure(&expr_node, expr_str, profile)?;
+    // Only a CR needs this pass, so skip the AST walk without one. It runs
+    // after `validate_structure`, which bounds the AST's depth.
+    // The keyword renames don't touch string literals, so the text as
+    // written serves for both the literals and any caret.
+    if expr_str.contains('\r') {
+        normalize_string_line_breaks(&mut expr_node, expr_str)?;
+    }
+    let mut accessed_symbols = HashSet::new();
+    let mut called_functions = HashSet::new();
+    let mut local_bindings = HashSet::new();
+    collect_symbols(
+        &expr_node,
+        &keyword_renames,
+        &mut accessed_symbols,
+        &mut called_functions,
+        &mut local_bindings,
+    );
+    // Check for nested comprehension variable shadowing
+    check_comprehension_shadowing(&expr_node, &HashSet::new(), expr_str)?;
+    Ok(ParsedExpression {
+        ast: expr_node,
+        source: raw.to_string(),
+        expr: expr_str.to_string(),
+        keyword_renames,
+        accessed_symbols,
+        called_functions,
+        local_bindings,
+    })
+}
 
-        match ruff_python_parser::parse_expression(&to_parse) {
-            Ok(parsed) => {
-                let expr_node = parsed.into_expr();
-                // Structural validation (matches Python implementation)
-                validate_structure(&expr_node, expr_str, profile)?;
-                let mut accessed_symbols = HashSet::new();
-                let mut called_functions = HashSet::new();
-                let mut local_bindings = HashSet::new();
-                collect_symbols(
-                    &expr_node,
-                    &keyword_renames,
-                    &mut accessed_symbols,
-                    &mut called_functions,
-                    &mut local_bindings,
-                );
-                // Check for nested comprehension variable shadowing
-                check_comprehension_shadowing(&expr_node, &HashSet::new(), expr_str)?;
-                return Ok(ParsedExpression {
-                    ast: expr_node,
-                    source: raw.to_string(),
-                    expr: expr_str.to_string(),
-                    keyword_renames,
-                    accessed_symbols,
-                    called_functions,
-                    local_bindings,
-                });
+/// Convert a ruff parse error into an [`ExpressionError`] with a caret into
+/// `source`. Pass the expression text as written, not the keyword-renamed
+/// text the parser saw: the renames keep every offset unchanged, and the
+/// author should see `Param.if`, not its placeholder.
+fn syntax_error(e: &ruff_python_parser::ParseError, source: &str) -> ExpressionError {
+    let msg = format!(
+        "Syntax error: {}",
+        syntax_error_message(&e.error, e.location, source)
+    );
+    let start = e.location.start().to_usize().min(source.len());
+    let end = e.location.end().to_usize().min(source.len());
+    // A zero-width range (such as end of input) has nothing to underline, so
+    // underline the line it is on: the whole expression when it is one line,
+    // and otherwise the line where the error is (for end of input, the last
+    // line), since the caret display shows only the line its span starts on.
+    let (col, end_col) = if start == end {
+        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = source[start..]
+            .find('\n')
+            .map_or(source.len(), |i| start + i);
+        (line_start, line_end)
+    } else {
+        (start, end)
+    };
+    ExpressionError::new(msg).with_span(source, col, end_col.max(col + 1))
+}
+
+/// The text of a ruff parse error, with two repairs where ruff's text means
+/// nothing to a template author, each worded as CPython words it:
+/// - an unrecognized character that doesn't print (a non-breaking space, a
+///   control character) is named by code point instead of printed;
+/// - for a `0x`, `0o` or `0b` prefix with no digits, ruff's lexer reports
+///   the `Debug` form of Rust's `ParseIntError` (`ParseIntError { kind:
+///   Empty }`); the literal is named instead.
+fn syntax_error_message(
+    error: &ruff_python_parser::ParseErrorType,
+    location: ruff_text_size::TextRange,
+    source: &str,
+) -> String {
+    use ruff_python_parser::{LexicalErrorType, ParseErrorType};
+    if let ParseErrorType::Lexical(LexicalErrorType::UnrecognizedToken { tok }) = error {
+        // ruff prints the character itself, which is invisible for a
+        // non-breaking space or a control character. Name it, as CPython
+        // does, using CPython's own definition of printable.
+        if crate::py_escape::is_non_printable(*tok) {
+            return format!("invalid non-printable character U+{:04X}", u32::from(*tok));
+        }
+    }
+    if let ParseErrorType::Lexical(LexicalErrorType::OtherError(text)) = error {
+        if text.starts_with("ParseIntError") {
+            let radix = source
+                .get(location.start().to_usize()..)
+                .and_then(|t| t.as_bytes().get(1))
+                .map(u8::to_ascii_lowercase);
+            let kind = match radix {
+                Some(b'x') => "hexadecimal",
+                Some(b'o') => "octal",
+                Some(b'b') => "binary",
+                _ => "number",
+            };
+            return format!("invalid {kind} literal");
+        }
+    }
+    error.to_string()
+}
+
+/// Reject a `\u` or `\U` escape whose value is a surrogate code point
+/// (U+D800 to U+DFFF) in a non-raw string literal (Expression Language
+/// §1.1.5). A string can't hold a surrogate, and ruff's lexer replaces one
+/// with U+FFFD without saying so, where CPython keeps it. The parser has
+/// already checked every escape's syntax, so this pass only finds where each
+/// escape starts and reads the hex digits after `\u` and `\U`.
+fn reject_surrogate_escapes(
+    part: &ast::StringLiteral,
+    source: &str,
+) -> Result<(), ExpressionError> {
+    if part.flags.prefix().is_raw() {
+        return Ok(());
+    }
+    let start = part.content_range().start().to_usize();
+    let end = part.content_range().end().to_usize();
+    let Some(content) = source.get(start..end) else {
+        return Ok(());
+    };
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let digits = match bytes.get(i + 1) {
+            Some(b'u') => 4,
+            Some(b'U') => 8,
+            // Any other escape, including `\\`, is two bytes long as far as
+            // finding the next escape goes: what follows its second byte
+            // (octal or hex digits, `{name}`) never holds a backslash.
+            _ => {
+                i += 2;
+                continue;
             }
-            Err(e) => {
-                // Rename the contextual keyword the parser actually rejected.
-                //
-                // The parser reports "Expected an identifier, but found a
-                // keyword" with its range starting exactly at the keyword
-                // token, so the offending text is located rather than searched
-                // for. This is what keeps the retry out of string literals: a
-                // keyword inside a literal parses fine and is therefore never
-                // the parser's error location. Scanning `source` for the first
-                // `.keyword` instead used to rewrite literals — `'a.class' +
-                // X.class` evaluated to "a.alassc1" rather than "a.classc1",
-                // silently, because `.class` inside the literal came first.
-                let error_offset = e.location.start().to_usize();
-                // Undo the multi-line paren wrap: `to_parse` is "(" + source
-                // + ")", so every offset the parser reports sits one byte to
-                // the right of the same character in `source`.
-                let kw_start = if is_multiline {
-                    error_offset.saturating_sub(1)
-                } else {
-                    error_offset
-                };
-                let found = rename_keyword_at(&mut source, kw_start, &mut keyword_renames);
-                if !found {
-                    let msg = format!("Syntax error: {}", e.error);
-                    let start = e.location.start().to_usize();
-                    let end = e.location.end().to_usize();
-                    // For zero-width ranges (like EOF), point at the last char
-                    let (col, end_col) = if start == end && !source.is_empty() {
-                        (0, source.len())
-                    } else {
-                        (start.min(source.len()), end.min(source.len()))
-                    };
-                    let mut err = ExpressionError::new(msg);
-                    if !source.is_empty() {
-                        err = err.with_span(&source, col, end_col.max(col + 1));
-                    }
-                    return Err(err);
-                }
+        };
+        let escape_end = i + 2 + digits;
+        if let Some(value) = content
+            .get(i + 2..escape_end)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        {
+            if (0xD800..=0xDFFF).contains(&value) {
+                let escape = &content[i..escape_end];
+                return Err(ExpressionError::new(format!(
+                    "Syntax error: {escape} is a surrogate code point, which a string can't hold"
+                ))
+                .with_span(source, start + i, start + escape_end));
             }
         }
+        i = escape_end;
+    }
+    Ok(())
+}
+
+/// Give every string literal the value CPython gives it when a CR LF or a
+/// lone CR is written inside it (Expression Language §1.1.5): CPython reads
+/// source with universal newlines, so each of those line breaks is one LF
+/// before any escape is decoded. ruff's lexer keeps them as written. A CR
+/// that an escape produces (`'\r'`, `'\x0d'`) isn't a line break in the
+/// source, so it stays.
+///
+/// The source text isn't rewritten, so every offset the parser reported,
+/// and every caret built from one, still points into the text as written.
+/// Instead each literal part whose source holds a CR is decoded again, by
+/// parsing that part alone with its line breaks made LF. That keeps ruff's
+/// decoding of every escape, including a backslash before the line break,
+/// which continues the line in a non-raw string and stays in a raw one.
+fn normalize_string_line_breaks(expr: &mut ast::Expr, source: &str) -> Result<(), ExpressionError> {
+    use ast::visitor::transformer::{walk_expr, Transformer};
+    use std::cell::RefCell;
+
+    struct Normalizer<'s> {
+        source: &'s str,
+        error: RefCell<Option<ExpressionError>>,
+    }
+
+    impl Normalizer<'_> {
+        /// The part's value with its source line breaks read as LF, or
+        /// `None` if its source has no CR.
+        fn decode(&self, part: &ast::StringLiteral) -> Result<Option<Box<str>>, ExpressionError> {
+            let start = part.range.start().to_usize();
+            let end = part.range.end().to_usize();
+            let Some(text) = self.source.get(start..end) else {
+                return Ok(None);
+            };
+            if !text.contains('\r') {
+                return Ok(None);
+            }
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            // The part already lexed as a string literal, and making each
+            // line break LF can't end it early or start an escape, so this
+            // parse doesn't fail, and no test can reach the error below. It
+            // stays as a guard: if the parse did fail, keeping the CR would
+            // give a wrong value without saying so.
+            match ruff_python_parser::parse_expression(&normalized).map(|p| p.into_expr()) {
+                Ok(ast::Expr::StringLiteral(s)) if !s.value.is_implicit_concatenated() => {
+                    Ok(Some(s.value.to_str().into()))
+                }
+                _ => Err(ExpressionError::new(
+                    "Internal error: a string literal with a line break in it could not be decoded",
+                )
+                .with_span(self.source, start, end)),
+            }
+        }
+    }
+
+    impl Transformer for Normalizer<'_> {
+        fn visit_expr(&self, expr: &mut ast::Expr) {
+            if self.error.borrow().is_some() {
+                return;
+            }
+            let ast::Expr::StringLiteral(s) = expr else {
+                walk_expr(self, expr);
+                return;
+            };
+            let mut parts: Vec<ast::StringLiteral> = s.value.iter().cloned().collect();
+            let mut changed = false;
+            for part in &mut parts {
+                match self.decode(part) {
+                    Ok(Some(value)) => {
+                        part.value = value;
+                        changed = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        *self.error.borrow_mut() = Some(e);
+                        return;
+                    }
+                }
+            }
+            // Rebuild the value rather than edit its parts in place: an
+            // implicitly concatenated value caches the joined string.
+            if changed {
+                s.value = if parts.len() == 1 {
+                    ast::StringLiteralValue::single(parts.remove(0))
+                } else {
+                    ast::StringLiteralValue::concatenated(parts)
+                };
+            }
+        }
+    }
+
+    let normalizer = Normalizer {
+        source,
+        error: RefCell::new(None),
+    };
+    normalizer.visit_expr(expr);
+    match normalizer.error.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -797,11 +1105,19 @@ fn validate_structure_inner(
             validate_structure_inner(&s.value, source, depth + 1, profile)?;
             validate_structure_inner(&s.slice, source, depth + 1, profile)?;
         }
+        // The evaluator evaluates slice bounds straight from the subscript,
+        // so a bound sits at the slice's own depth, not one level below it.
+        ast::Expr::Slice(sl) => {
+            for bound in [&sl.lower, &sl.upper, &sl.step].into_iter().flatten() {
+                validate_structure_inner(bound, source, depth, profile)?;
+            }
+        }
         ast::Expr::Attribute(a) => {
             validate_structure_inner(&a.value, source, depth + 1, profile)?;
         }
         ast::Expr::StringLiteral(s) => {
             for part in &s.value {
+                reject_surrogate_escapes(part, source)?;
                 if matches!(
                     part.flags.prefix(),
                     ruff_python_ast::str_prefix::StringLiteralPrefix::Unicode
@@ -1134,79 +1450,167 @@ mod tests {
         assert!(!parsed.keyword_renames.is_empty());
     }
 
-    /// Helper: rename at `kw_start` and report the rewritten source plus the
-    /// single (placeholder, original) pair recorded, if any.
-    fn rename_once(source: &str, kw_start: usize) -> (bool, String, Option<(String, String)>) {
-        let mut s = source.to_string();
+    /// Helper: run the rename pass in single-line mode and return the
+    /// rewritten source plus every (original, placeholder) pair, sorted.
+    fn rename_all(source: &str) -> (String, Vec<(String, String)>) {
         let mut renames = HashMap::new();
-        let found = rename_keyword_at(&mut s, kw_start, &mut renames);
-        let pair = renames.iter().next().map(|(p, o)| (p.clone(), o.clone()));
-        (found, s, pair)
+        let out =
+            rename_contextual_keywords(source, ruff_python_parser::Mode::Expression, &mut renames)
+                .unwrap();
+        let mut pairs: Vec<_> = renames.into_iter().map(|(p, o)| (o, p)).collect();
+        pairs.sort();
+        (out, pairs)
     }
 
-    // These exercise `rename_keyword_at` directly rather than through
-    // evaluation. Going through evaluation cannot distinguish exact token
-    // delimiting from a keyword-prefix match, because `resolve_keyword_renames`
-    // rewrites `.placeholder` to `.original` as an unanchored substring and
-    // `make_replacement` only ever changes a keyword's first character — so a
-    // truncated "as" placeholder inside "assert" happens to reconstruct
-    // correctly. The defect is still real (the wrong keyword gets recorded as
-    // renamed), it is just invisible downstream, so it is pinned here.
+    // These exercise `rename_contextual_keywords` directly rather than
+    // through evaluation, so they observe exactly which keyword each rename
+    // recorded (`assert`, not a truncated `as`), independently of how the
+    // evaluator maps placeholders back.
     #[test]
-    fn rename_keyword_at_delimits_the_whole_token() {
+    fn rename_delimits_the_whole_token() {
         // "assert" must be renamed as "assert", not as the keyword "as"
         // followed by leftover "sert".
-        let (found, source, pair) = rename_once("X.assert", 2);
-        assert!(found);
-        let (placeholder, original) = pair.expect("a rename must be recorded");
+        let (source, pairs) = rename_all("X.assert");
+        assert_eq!(pairs.len(), 1);
+        let (original, placeholder) = &pairs[0];
         assert_eq!(original, "assert");
         assert_eq!(placeholder.len(), "assert".len());
         assert_eq!(source, format!("X.{placeholder}"));
-        assert_eq!(source.len(), "X.assert".len());
     }
 
     #[test]
-    fn rename_keyword_at_renames_a_short_keyword_exactly() {
+    fn rename_renames_a_short_keyword_exactly() {
         // Negative control for the above: "as" on its own is still renamed.
-        let (found, source, pair) = rename_once("X.as + 1", 2);
-        assert!(found);
-        let (placeholder, original) = pair.expect("a rename must be recorded");
+        let (source, pairs) = rename_all("X.as + 1");
+        assert_eq!(pairs.len(), 1);
+        let (original, placeholder) = &pairs[0];
         assert_eq!(original, "as");
         assert_eq!(source, format!("X.{placeholder} + 1"));
     }
 
     #[test]
-    fn rename_keyword_at_ignores_non_keyword_attributes() {
+    fn rename_ignores_non_keyword_attributes() {
         // "iffy" starts with the keyword "if" but is a perfectly good
         // attribute name; nothing may be rewritten.
-        let (found, source, pair) = rename_once("X.iffy", 2);
-        assert!(!found);
-        assert_eq!(source, "X.iffy");
-        assert!(pair.is_none());
+        assert_eq!(rename_all("X.iffy"), ("X.iffy".to_string(), vec![]));
     }
 
     #[test]
-    fn rename_keyword_at_requires_a_preceding_dot() {
-        // A bare keyword is a genuine syntax error, not an attribute name.
-        let (found, source, _) = rename_once("1 + class", 4);
-        assert!(!found);
-        assert_eq!(source, "1 + class");
+    fn rename_requires_a_directly_preceding_dot() {
+        // A bare keyword is a genuine syntax error, not an attribute name,
+        // and so is a keyword separated from its `.` by white space.
+        assert_eq!(rename_all("1 + class"), ("1 + class".to_string(), vec![]));
+        assert_eq!(rename_all("X. class"), ("X. class".to_string(), vec![]));
+        // White space before the `.` is fine, as it is for any attribute.
+        let (source, pairs) = rename_all("X .class");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(source, format!("X .{}", pairs[0].1));
     }
 
     #[test]
-    fn rename_keyword_at_tolerates_bad_offsets() {
-        // Offsets are range-guarded rather than trusted. One-past-the-end is
-        // reachable in practice: undoing the multi-line wrap subtracts one, so
-        // an error reported at the trailing ')' lands just past `source`.
-        // Without the guard, indexing `kw_start - 1` panics.
-        assert!(!rename_once("X.class", 0).0);
-        assert!(!rename_once("X.class", "X.class".len()).0);
-        assert!(!rename_once("X.class", "X.class".len() + 1).0);
-        assert!(!rename_once("X.class", 999).0);
-        // A mid-character offset needs no separate check, and is declined here
-        // by the dot check: byte 1 is inside the 3-byte '日', and the byte
-        // before it is not '.'.
-        assert!(!rename_once("日.class", 1).0);
+    fn rename_leaves_string_literals_alone() {
+        // `.class` inside the literal comes first and must not be touched.
+        let (source, pairs) = rename_all("'a.class' + X.class");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(source, format!("'a.class' + X.{}", pairs[0].1));
+    }
+
+    #[test]
+    fn rename_handles_multi_byte_text_and_interpolations() {
+        let (source, pairs) = rename_all("'日' + 日.class + f'{X.if}'");
+        let names: Vec<_> = pairs.iter().map(|(o, _)| o.as_str()).collect();
+        assert_eq!(names, ["class", "if"]);
+        assert_eq!(source.len(), "'日' + 日.class + f'{X.if}'".len());
+        assert!(source.starts_with("'日' + 日."), "{source}");
+    }
+
+    #[test]
+    fn rename_shares_and_separates_placeholders() {
+        // Repeated accesses share one entry. Different keywords get different
+        // placeholders even when the first choice for one ("as" -> "bs") is
+        // what another ("is" -> "bs") already took.
+        let (source, pairs) = rename_all("A.is + B.as + C.is");
+        assert_eq!(pairs.len(), 2);
+        let (as_p, is_p) = (&pairs[0].1, &pairs[1].1);
+        assert_ne!(as_p, is_p);
+        assert_eq!(source, format!("A.{is_p} + B.{as_p} + C.{is_p}"));
+    }
+
+    #[test]
+    fn rename_avoids_names_the_parser_normalizes() {
+        // Fullwidth `ｂｓ` and the ligature `ﬀ` are the names `bs` and `ff` to
+        // the parser, so neither may be a placeholder.
+        let (source, pairs) = rename_all("X.\u{ff42}\u{ff53} + X.is");
+        assert_eq!(pairs, [("is".to_string(), "cs".to_string())]);
+        assert_eq!(source, "X.\u{ff42}\u{ff53} + X.cs");
+        let (_, pairs) = rename_all("X.af + X.bf + X.cf + X.df + X.ef + X.\u{fb00} + X.if");
+        assert_eq!(pairs, [("if".to_string(), "gf".to_string())]);
+    }
+
+    #[test]
+    fn rename_only_avoids_whole_names() {
+        // Text in a literal, or inside a longer name, is not a name the
+        // parser sees, so the first choice is still free.
+        assert_eq!(
+            rename_all("'af' + X.afx + X.if").1,
+            [("if".to_string(), "af".to_string())]
+        );
+    }
+
+    /// Every two-character ASCII identifier, built from character ranges
+    /// rather than from the search's own alphabets, so a test catches a
+    /// character dropped from them.
+    fn all_two_char_identifiers() -> HashSet<String> {
+        let start: Vec<char> = ('a'..='z').chain('A'..='Z').chain(['_']).collect();
+        let cont: Vec<char> = start.iter().copied().chain('0'..='9').collect();
+        let mut all = HashSet::new();
+        for &a in &start {
+            for &b in &cont {
+                all.insert(format!("{a}{b}"));
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn make_replacement_tries_every_first_letter() {
+        // With `af` to `yf` taken, the first-letter search still reaches `zf`.
+        let used: HashSet<String> = (b'a'..=b'y').map(|c| format!("{}f", c as char)).collect();
+        assert_eq!(make_replacement("if", &used).as_deref(), Some("zf"));
+    }
+
+    #[test]
+    fn make_replacement_searches_past_the_first_letter() {
+        let mut used: HashSet<String> = (b'a'..=b'z').map(|c| format!("{}f", c as char)).collect();
+        assert_eq!(make_replacement("if", &used).as_deref(), Some("aa"));
+        used.insert("aa".to_string());
+        assert_eq!(make_replacement("if", &used).as_deref(), Some("ab"));
+        // The search skips keywords: with `aa` to `ar` taken, `as` is next.
+        used.extend((b'a'..=b'r').map(|c| format!("a{}", c as char)));
+        assert_eq!(make_replacement("if", &used).as_deref(), Some("at"));
+        // Longer keywords search the same way.
+        let used: HashSet<String> = (b'a'..=b'z')
+            .map(|c| format!("{}lass", c as char))
+            .collect();
+        assert_eq!(make_replacement("class", &used).as_deref(), Some("aaaaa"));
+    }
+
+    #[test]
+    fn make_replacement_reaches_every_identifier() {
+        // Whichever single identifier is left free, the search finds it:
+        // uppercase, digits and `_`, in either position.
+        let all = all_two_char_identifiers();
+        assert_eq!(all.len(), 53 * 63);
+        for free in ["aZ", "Za", "a0", "Z9", "_a", "a_", "__"] {
+            let mut used = all.clone();
+            used.remove(free);
+            assert_eq!(make_replacement("if", &used).as_deref(), Some(free));
+        }
+        // A keyword is never chosen, even when it is the only name left.
+        let mut used = all.clone();
+        used.remove("as");
+        assert_eq!(make_replacement("if", &used), None);
+        assert_eq!(make_replacement("if", &all), None);
     }
 
     #[test]

@@ -71,9 +71,11 @@ The summary preserves the order in which parameters are defined in the template 
 is important for human-readable output — users expect to see parameters in the order they
 wrote them, not sorted alphabetically or in hash map iteration order.
 
-The implementation captures the order from `job_template.parameter_definitions_list()` before
-job creation (which stores parameters in a `HashMap`), then uses that order vector when
-iterating over `job.parameters` for display.
+The implementation captures the parameter names from `job_template.parameter_definitions_list()`
+before job creation, then looks each one up in `job.parameters` for display. `job.parameters`
+lists the job template's parameters in the same order, but after them it also holds, in
+byte-wise name order, the parameters that only an `--environment` template defines, which the
+summary does not show.
 
 ## Task Count Calculation
 
@@ -83,20 +85,27 @@ chunked parameters (CHUNK[INT]) are counted as individual tasks rather than chun
 the true task count.
 
 ```rust
-fn step_total_tasks(step: &job::Step) -> usize {
+fn step_total_tasks(step: &job::Step) -> Result<u64, String> {
     match &step.parameter_space {
-        None => 1,
-        Some(ps) => {
-            match StepParameterSpaceIterator::new_with_chunk_override(ps, Some(1)) {
-                Ok(it) => it.len(),
-                Err(_) => 1,
-            }
-        }
+        None => Ok(1),
+        Some(ps) => StepParameterSpaceIterator::new_with_chunk_override(ps, Some(1))
+            .map(|it| it.len())
+            .map_err(|e| format!("Step '{}': {e}", step.name)),
     }
 }
 ```
 
 Steps with no parameter space have exactly 1 task (the implicit single task).
+
+Task counts are `u64`, the type of `StepParameterSpaceIterator::len`, so they are exact on
+every target, including one where `usize` is 32 bits. The job summary's total is their
+checked sum: when it passes `u64::MAX` (two steps of 2^63 tasks) the command fails with
+`Job '<name>' has more than 18446744073709551615 tasks in total, so the total cannot be
+reported.` rather than printing a wrapped total. A single step can have more than
+`u64::MAX` tasks too (a chunked step: the job has its chunks, but counting one task per value
+overflows); the summary then fails with `Step '<name>': Validation error: Total parameter
+space size overflow: the product of parameter dimensions is too large.` rather than reporting
+a count.
 
 ## Job Summary Output
 
@@ -145,7 +154,7 @@ parameter definitions are arrays of `{"name", "type"}` objects. Optional fields
 ### YAML Format
 
 The YAML output contains the same structured data as JSON, serialized via
-`serde_yaml::to_string()`. Both formats share the same `serde_json::Value` construction
+`serde_saphyr::to_string()`. Both formats share the same `serde_json::Value` construction
 code, so they are always in sync.
 
 ## Step Summary Output
@@ -168,7 +177,7 @@ Three private structs organize the collected summary data:
 struct StepInfo {
     name: String,
     description: Option<String>,
-    total_tasks: usize,
+    total_tasks: u64,
     task_params: Vec<(String, String)>,  // (name, type_name)
     envs: Vec<String>,
     deps: Vec<String>,
@@ -208,8 +217,8 @@ names:
 
 | Aspect | Python | Rust |
 |--------|--------|------|
-| Result type | `OpenJDJobSummaryResult` / `OpenJDStepSummaryResult` dataclasses | Inline output in `output_*_summary()` functions |
-| Output decorator | `@print_cli_result` handles format dispatch | Manual `match` on output format string |
+| Result type | `OpenJDJobSummaryResult` / `OpenJDStepSummaryResult` dataclasses | `JobSummaryResult` / `StepSummaryResult` structs implementing `CliResult` |
+| Output decorator | `@print_cli_result` handles format dispatch | The shared `print_cli_result` function in `src/common.rs` |
 | JSON/YAML parity | Identical structured output in both | Identical — same value, different serializer |
 | Parameter display | Shows `description` field | Shows `value` field |
 

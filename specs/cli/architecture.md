@@ -44,8 +44,8 @@ Each command module exports an `Args` struct (clap derive) and an `execute()` fu
 | `serde_json` | JSON output formatting, inline JSON parameter parsing, path mapping rule loading |
 | `serde-saphyr` | YAML output formatting and YAML parameter/task file loading |
 | `tokio` | Async runtime (`rt-multi-thread`, `macros`) for session execution |
-| `log` | Logging facade; custom `Log` impl for subprocess output |
-| `chrono` | Timestamp formatting (local, UTC) for session logs |
+| `log` | Logging facade; custom `Log` impl that prints subprocess output and `EXCEPTION_INFO` warnings and errors |
+| `jiff` | Timestamp formatting (local, UTC) for session logs |
 
 ## Public API Surface
 
@@ -54,7 +54,8 @@ The crate is a binary (`[[bin]] name = "openjd"`), so it has no library API. How
 normalization from the run module.
 
 **Exported from `run/mod.rs` (crate-internal):**
-- `parse_cli_parameters(&[String]) -> Result<HashMap<String, ExprValue>>` — Parses `-p`/`--parameter` arguments
+- `parse_cli_parameters(&[String], &HashSet<String>) -> Result<HashMap<String, ExprValue>>` — Parses `-p`/`--parameter` arguments; the set names the FLOAT parameters (see [parameter-parsing.md](parameter-parsing.md#value-coercion))
+- `float_parameter_names(&JobTemplate, &[EnvironmentTemplate]) -> HashSet<String>` — The FLOAT parameter names for `parse_cli_parameters`
 - `strip_extended_prefix(&Path) -> PathBuf` — Removes Windows extended-length path prefixes
 
 ## Entry Point Flow
@@ -124,7 +125,8 @@ this transparently.
 ### Global State for Logging
 
 `SESSION_START` and `TIMESTAMP_FORMAT` are `OnceLock<T>` globals initialized by the `run`
-command. The `SessionLogger` reads these to format timestamps on subprocess output lines.
+command. The `SessionLogger` reads these to format timestamps on the lines it prints (see
+[logging.md](logging.md)).
 
 This is global state, which is generally undesirable, but it's the pragmatic choice given
 `log::Log`'s interface constraint: the `log()` method receives only a `&Record` with no

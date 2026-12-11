@@ -4,18 +4,18 @@
 //! Tests for the `supportedExtensions` parameter on decode entry
 //! points, plus the `getSupportedExtensions` helper.
 //!
-//! Resolves F8: every decode call previously used a JS-binding-local
-//! hardcoded list of supported extensions. That list diverged from
-//! the CLI's list and silently lagged `openjd-model`'s
-//! `ModelExtension` authority. Hosts could not tighten the set —
-//! e.g. a template-viewer extension had no way to disable EXPR.
+//! Covers finding F8: the decode calls take their supported extensions
+//! from `openjd-model`'s `ModelExtension` authority, not from a
+//! JS-binding-local hardcoded list that can diverge from the CLI's list
+//! and lag `ModelExtension`, and hosts can tighten the set (e.g. a
+//! template-viewer extension can disable EXPR).
 //!
-//! The new surface:
+//! The surface:
 //!
 //! * Every decode entry point takes an optional trailing
 //!   `supportedExtensions: Option<Vec<String>>` argument.
 //! * Omitted / `None` means "use the full default from
-//!   `ModelExtension::ALL`" — which is now the one authoritative
+//!   `ModelExtension::ALL`" — the one authoritative
 //!   source in `openjd-model`.
 //! * An empty slice `[]` disables every extension.
 //! * An unknown extension name in the list is rejected by the
@@ -225,4 +225,50 @@ fn decode_environment_empty_allowlist_accepts_plain_template() {
     let empty: Vec<String> = vec![];
     decode_environment_template_str(ENV_TEMPLATE, None, None, Some(empty.as_slice()))
         .expect("empty allowlist fine when env template uses no extensions");
+}
+
+// ── ENV_PARAMS is not supported yet ─────────────────────────────────
+
+/// ENV_PARAMS (RFC 0010) is not supported yet: openjd-model accepts it only
+/// for a caller that sets `CallerLimits::accept_unreleased_env_params`,
+/// which this crate never does. So a template that lists it is rejected,
+/// with openjd-model's message for an unsupported name, even when the caller
+/// names ENV_PARAMS in `supportedExtensions`.
+#[test]
+fn env_params_is_rejected_even_when_supported_extensions_names_it() {
+    const JOB: &str = r#"{
+        "specificationVersion": "jobtemplate-2023-09",
+        "name": "T",
+        "extensions": ["ENV_PARAMS", "EXPR"],
+        "steps": [
+            {"name": "S", "script": {"actions": {"onRun": {"command": "x"}}}}
+        ]
+    }"#;
+    const ENV: &str = r#"{
+        "specificationVersion": "environment-2023-09",
+        "extensions": ["ENV_PARAMS", "EXPR"],
+        "environment": {"name": "E", "variables": {"FOO": "bar"}}
+    }"#;
+    let named = ["ENV_PARAMS".to_string(), "EXPR".to_string()];
+    let limits = openjd_for_js::model::JsCallerLimits::new();
+    for supported in [None, Some(named.as_slice())] {
+        let job = decode_job_template_str(JOB, None, Some(&limits), supported);
+        assert_eq!(
+            job.err().as_deref(),
+            Some(
+                "Model validation error: 1 validation error for JobTemplate\n\
+                 extensions:\n\tUnsupported extension names: ENV_PARAMS"
+            ),
+            "{supported:?}"
+        );
+        let env = decode_environment_template_str(ENV, None, Some(&limits), supported);
+        assert_eq!(
+            env.err().as_deref(),
+            Some(
+                "Model validation error: 1 validation error for EnvironmentTemplate\n\
+                 extensions:\n\tUnsupported extension names: ENV_PARAMS"
+            ),
+            "{supported:?}"
+        );
+    }
 }

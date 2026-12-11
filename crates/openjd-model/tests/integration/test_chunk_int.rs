@@ -191,7 +191,7 @@ fn range_list_malformed_format_string() {
     .to_string();
     assert_eq!(
         err,
-        "Validation error: 'jobtemplate-2023-09' failed checks: Failed to parse interpolation expression at [0, 20]. Reason: Braces mismatch.\n  {{ Job.Parameter.Foo\n  ^~"
+        "Validation error: 'jobtemplate-2023-09' failed checks: steps[0] -> parameterSpace -> taskParameterDefinitions[0]: Failed to parse interpolation expression at [0, 20]. Reason: Braces mismatch.\n  {{ Job.Parameter.Foo\n  ^~"
     );
 }
 
@@ -680,6 +680,56 @@ fn create_chunked_job(template_json: &str) -> openjd_model::job::Job {
     create_job(&jt, &processed, &jt.default_validation_context()).unwrap()
 }
 
+/// The resolved `chunks` of a one-step job whose `CHUNK[INT]` parameter has
+/// the `chunks` object `chunks` (JSON text), with job parameters `D = d`
+/// and `T = t` (INT) for format strings to read.
+fn resolved_chunks(chunks: &str, d: i64, t: i64) -> openjd_model::job::ResolvedChunks {
+    let job = create_chunked_job(&format!(
+        r#"{{
+        "specificationVersion": "jobtemplate-2023-09",
+        "extensions": ["TASK_CHUNKING"],
+        "name": "Test",
+        "parameterDefinitions": [
+            {{"name": "D", "type": "INT", "default": {d}}},
+            {{"name": "T", "type": "INT", "default": {t}}}
+        ],
+        "steps": [{{
+            "name": "S",
+            "parameterSpace": {{"taskParameterDefinitions": [
+                {{"name": "F", "type": "CHUNK[INT]", "range": "1-5000000000", "chunks": {chunks}}}
+            ]}},
+            "script": {{"actions": {{"onRun": {{"command": "echo"}}}}}}
+        }}]
+    }}"#
+    ));
+    let ps = job.steps[0].parameter_space.as_ref().unwrap();
+    match &ps.task_parameter_definitions["F"] {
+        openjd_model::job::TaskParameter::ChunkInt { chunks, .. } => chunks.clone(),
+        other => panic!("expected CHUNK[INT], got {other:?}"),
+    }
+}
+
+#[test]
+fn chunks_fields_beyond_2_pow_32_are_kept() {
+    // `ResolvedChunks` fields are u64: values above 2^32 survive on every
+    // target (a 32-bit usize truncated 4294967297 to 1 and 4294967296 to
+    // 0, which also turned adaptive chunking off).
+    let literal = resolved_chunks(
+        r#"{"defaultTaskCount": 4294967297, "targetRuntimeSeconds": 4294967296, "rangeConstraint": "CONTIGUOUS"}"#,
+        0,
+        0,
+    );
+    assert_eq!(literal.default_task_count, 4_294_967_297);
+    assert_eq!(literal.target_runtime_seconds, Some(4_294_967_296));
+    let from_params = resolved_chunks(
+        r#"{"defaultTaskCount": "{{Param.D}}", "targetRuntimeSeconds": "{{Param.T}}", "rangeConstraint": "CONTIGUOUS"}"#,
+        4_294_967_298,
+        4_294_967_299,
+    );
+    assert_eq!(from_params.default_task_count, 4_294_967_298);
+    assert_eq!(from_params.target_runtime_seconds, Some(4_294_967_299));
+}
+
 #[test]
 fn chunked_contiguous_list_chunksize_1() {
     let job = create_chunked_job(
@@ -840,6 +890,44 @@ fn chunked_adaptive_contiguous_range_35() {
     assert_eq!(tasks.len(), 4);
 }
 
+/// An adaptive CHUNK[INT] parameter written first in an explicit
+/// combination still varies fastest, as with no combination and as in the
+/// Python reference: every value of `B` runs before the next chunk of `P`.
+#[test]
+fn adaptive_chunk_is_innermost_in_an_explicit_combination() {
+    let job = create_chunked_job(
+        r#"{
+        "specificationVersion": "jobtemplate-2023-09",
+        "extensions": ["TASK_CHUNKING"],
+        "name": "Test",
+        "steps": [{"name": "S",
+            "parameterSpace": {"taskParameterDefinitions": [
+                {"name": "P", "type": "CHUNK[INT]", "range": "1-4",
+                 "chunks": {"defaultTaskCount": 2, "targetRuntimeSeconds": 20, "rangeConstraint": "CONTIGUOUS"}},
+                {"name": "B", "type": "INT", "range": [10, 20]}
+            ], "combination": "P * B"},
+            "script": {"actions": {"onRun": {"command": "echo"}}}
+        }]
+    }"#,
+    );
+    let ps = job.steps[0].parameter_space.as_ref().unwrap();
+    let iter = StepParameterSpaceIterator::new(ps).unwrap();
+    assert!(iter.chunks_adaptive());
+    let got: Vec<(String, String)> = iter
+        .map(|t| {
+            (
+                t["B"].value.to_display_string(),
+                t["P"].value.to_display_string(),
+            )
+        })
+        .collect();
+    let want = [("10", "1-2"), ("10", "3-4"), ("20", "1-2"), ("20", "3-4")];
+    assert_eq!(
+        got,
+        want.map(|(b, p)| (b.to_string(), p.to_string())).to_vec()
+    );
+}
+
 #[test]
 fn chunked_contiguous_negative_frames() {
     let job = create_chunked_job(
@@ -933,9 +1021,10 @@ fn chunks_parameter_name() {
     );
     let ps = job.steps[0].parameter_space.as_ref().unwrap();
     let iter = StepParameterSpaceIterator::new(ps).unwrap();
-    // Non-adaptive chunking doesn't set chunks_parameter_name in the same way
-    // Just verify the iterator works
+    // Non-adaptive chunking reports the chunked parameter and its size too.
     assert!(!iter.chunks_adaptive());
+    assert_eq!(iter.chunks_parameter_name(), Some("MyChunked"));
+    assert_eq!(iter.chunks_default_task_count(), Some(1));
     let tasks: Vec<_> = iter.collect();
     assert_eq!(tasks.len(), 2);
 }
@@ -1245,7 +1334,7 @@ fn noncontiguous_chunk_get_matches_iteration() {
     let iter = StepParameterSpaceIterator::new(ps).unwrap();
     let iterated: Vec<String> = chunk_strings(template);
     assert_eq!(iterated, vec!["1,2,4", "6,9", "12,13"]);
-    let accessed: Vec<String> = (0..iterated.len())
+    let accessed: Vec<String> = (0..iterated.len() as u64)
         .map(|i| match &iter.get(i).unwrap()["P"].value {
             openjd_expr::ExprValue::RangeExpr(r) => r.to_string(),
             other => panic!("expected a RangeExpr chunk value, got {other:?}"),

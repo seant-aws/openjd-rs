@@ -163,24 +163,23 @@ fn multiline_conditional() {
 }
 #[test]
 fn multiline_float_passthrough_not_misaligned() {
-    // Regression: multi-line sources are wrapped in "(...)" before parsing,
-    // shifting AST offsets by 1; float passthrough sliced the unwrapped
-    // source with the shifted range, displaying "2.5 " instead of "12.5".
+    // Regression: float passthrough slices the source with AST offsets, so a
+    // range shifted by 1 displays "2.5 " instead of "12.5". Multi-line
+    // sources are parsed in the parser's parenthesized mode with no shift;
+    // this pins that the offsets line up with the source.
     assert_eq!(eval("12.5 if True else\n0.0").to_display_string(), "12.5");
     assert_eq!(
         eval("12.5 if False else\n30.25").to_display_string(),
         "30.25"
     );
 }
-// Regression: the contextual-keyword retry scanned `source` for the first
-// `.keyword` and rewrote it, with no idea where the parser had actually
-// objected. For `'a.class' + X.class` the first match is inside the string
-// literal, so the literal was rewritten and the expression evaluated to
-// "a.alassc1" — a silently wrong value, with no error surfaced. The retry now
-// renames at the parser's error offset, which is never inside a literal
-// (a literal parses fine).
+// Regression: a contextual-keyword retry that scans `source` for the first
+// `.keyword` and rewrites it, with no idea where the parser objected, finds
+// the match inside the string literal of `'a.class' + X.class` and evaluates
+// to "a.alassc1" — a silently wrong value, with no error surfaced. The rename
+// runs on the lexer's tokens, and a literal is a single string token.
 #[test]
-fn keyword_retry_leaves_string_literals_alone() {
+fn keyword_rename_leaves_string_literals_alone() {
     let mut st = SymbolTable::new();
     st.set("X.class", "c1").unwrap();
     assert_eq!(
@@ -190,10 +189,10 @@ fn keyword_retry_leaves_string_literals_alone() {
 }
 
 #[test]
-fn keyword_retry_leaves_literals_alone_in_either_order() {
-    // The literal after the keyword access was never the failing case (the
-    // scan found the real one first), so it is the negative control: both
-    // orders must now agree.
+fn keyword_rename_leaves_literals_alone_in_either_order() {
+    // A literal after the keyword access does not fool a source scan (the
+    // scan finds the real one first), so it is the negative control: both
+    // orders must agree.
     let mut st = SymbolTable::new();
     st.set("X.class", "c1").unwrap();
     assert_eq!(
@@ -209,9 +208,9 @@ fn keyword_retry_leaves_literals_alone_in_either_order() {
 }
 
 #[test]
-fn keyword_retry_still_renames_multiple_distinct_keywords() {
-    // Negative control: the retry must still fix every contextual keyword,
-    // one parse attempt at a time, including repeats of the same keyword.
+fn keyword_rename_still_renames_multiple_distinct_keywords() {
+    // Negative control: the rename must still fix every contextual keyword,
+    // including repeats of the same keyword.
     let mut st = SymbolTable::new();
     st.set("A.class", "a1").unwrap();
     st.set("B.if", "b1").unwrap();
@@ -223,13 +222,9 @@ fn keyword_retry_still_renames_multiple_distinct_keywords() {
 }
 
 #[test]
-fn keyword_retry_handles_keyword_prefixes_of_other_keywords() {
-    // End-to-end smoke check only. It does NOT pin the token delimiting:
-    // truncating `.assert` to the keyword `.as` still evaluates correctly,
-    // because resolve_keyword_renames rewrites `.placeholder` to `.original`
-    // as an unanchored substring and make_replacement only changes a keyword's
-    // first character, so the truncated placeholder reconstructs by accident.
-    // The delimiting is pinned by the rename_keyword_at_* unit tests in
+fn keyword_rename_handles_keyword_prefixes_of_other_keywords() {
+    // End-to-end smoke check. The token delimiting itself (`.assert` renamed
+    // as `assert`, not `as`) is pinned by the rename_* unit tests in
     // eval/parse.rs, which observe the recorded rename directly.
     let mut st = SymbolTable::new();
     st.set("X.assert", "v").unwrap();
@@ -240,7 +235,40 @@ fn keyword_retry_handles_keyword_prefixes_of_other_keywords() {
 }
 
 #[test]
-fn keyword_retry_requires_attribute_position() {
+fn keyword_rename_maps_back_placeholders_that_are_prefixes_of_others() {
+    // `is` and `as` both want the placeholder `bs`, and `assert`, `async`
+    // and `await` want `bssert`, `bsync` and `bwait` (the `a...` forms are
+    // keywords). Mapping back by substring turned `Param.bssert` into
+    // `Param.isssert` whenever the rename map's hash order visited `bs`
+    // first, so these failed about half the time. Each run builds a fresh
+    // map with a fresh hash seed, so many runs cover both orders.
+    for (expr, a, b) in [
+        ("Param.is + Param.assert", "Param.is", "Param.assert"),
+        ("Param.as + Param.async", "Param.as", "Param.async"),
+        ("Param.is + Param.await", "Param.is", "Param.await"),
+    ] {
+        let mut st = SymbolTable::new();
+        st.set(a, 1i64).unwrap();
+        st.set(b, 2i64).unwrap();
+        for _ in 0..200 {
+            assert_eq!(eval_with(expr, &st).to_display_string(), "3", "{expr}");
+        }
+    }
+}
+
+#[test]
+fn keyword_rename_maps_back_every_segment() {
+    // Placeholders in the middle of a dotted path map back as well as the
+    // last segment does.
+    let mut st = SymbolTable::new();
+    st.set("X.if.y", 7i64).unwrap();
+    st.set("X.if.class", 8i64).unwrap();
+    assert_eq!(eval_with("X.if.y", &st).to_display_string(), "7");
+    assert_eq!(eval_with("X.if.class", &st).to_display_string(), "8");
+}
+
+#[test]
+fn keyword_rename_requires_attribute_position() {
     // Negative control for the "must follow a '.'" guard: a bare keyword is a
     // real syntax error and must not be renamed into a valid identifier.
     assert!(eval_err_msg("1 + class").contains("Syntax error"));
@@ -248,8 +276,8 @@ fn keyword_retry_requires_attribute_position() {
 }
 
 #[test]
-fn keyword_retry_offsets_are_bytes_not_chars() {
-    // The old boundary check indexed `source.chars().nth(byte_offset)`, mixing
+fn keyword_rename_offsets_are_bytes_not_chars() {
+    // A boundary check that indexes `source.chars().nth(byte_offset)` mixes
     // a byte offset into a char index. With multi-byte characters ahead of the
     // attribute the two diverge, and `.if` inside `.iffy` could pass the
     // "followed by a non-identifier" check and be rewritten. `.iffy` is not a
@@ -271,10 +299,11 @@ fn keyword_retry_offsets_are_bytes_not_chars() {
 }
 
 #[test]
-fn keyword_retry_multiline_offset_is_unwrapped() {
-    // Multi-line sources are parsed wrapped in "(...)", so the parser's error
-    // offset is one byte right of `source`. If that shift were not undone the
-    // rename would land on the character after the keyword.
+fn keyword_rename_multiline_offsets_line_up() {
+    // A rename at an offset one byte right of `source` would land on the
+    // character after the keyword. The rename runs on lexer tokens of the
+    // source itself; this pins that in a multi-line source it hits the
+    // keyword and skips the literal.
     let mut st = SymbolTable::new();
     st.set("X.class", "c1").unwrap();
     assert_eq!(
@@ -285,6 +314,170 @@ fn keyword_retry_multiline_offset_is_unwrapped() {
         eval_with("X.class if True else\n'no'", &st).to_display_string(),
         "c1"
     );
+}
+
+// Regression: the parser NFKC-normalizes non-ASCII identifiers, so keyword
+// placeholders are checked against every identifier as the parser sees it,
+// not only against the raw text. Fullwidth `ｂｓ` parses as `bs`, the
+// first-choice placeholder for `is`; mapping it back to `Param.is` would
+// evaluate to "isis" with `accessed_symbols` listing only `Param.is`.
+#[test]
+fn keyword_placeholder_avoids_fullwidth_identifiers() {
+    let mut st = SymbolTable::new();
+    st.set("Param.bs", "fullwidth-bs").unwrap();
+    st.set("Param.is", "is").unwrap();
+    for (expr, expected) in [
+        ("Param.\u{ff42}\u{ff53} + Param.is", "fullwidth-bsis"),
+        ("Param.is + Param.\u{ff42}\u{ff53}", "isfullwidth-bs"),
+        (
+            "Param.\u{ff42}\u{ff53} if Param.is == 'is' else ''",
+            "fullwidth-bs",
+        ),
+    ] {
+        let parsed = ParsedExpression::new(expr).unwrap();
+        let mut symbols: Vec<_> = parsed.accessed_symbols().iter().cloned().collect();
+        symbols.sort();
+        assert_eq!(symbols, ["Param.bs", "Param.is"], "{expr}");
+        assert_eq!(
+            parsed.evaluate(&st).unwrap().to_display_string(),
+            expected,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn keyword_placeholder_avoids_other_nfkc_forms() {
+    // Mathematical bold `𝐚𝐟` normalizes to `af`, the first choice for `if`.
+    let mut st = SymbolTable::new();
+    st.set("Param.af", 1i64).unwrap();
+    st.set("Param.if", 10i64).unwrap();
+    assert_eq!(
+        eval_with("Param.\u{1d41a}\u{1d41f} + Param.if", &st).to_display_string(),
+        "11"
+    );
+    // The ligature `ﬀ` normalizes to `ff`, which `if` gets once `af` to `ef`
+    // are taken.
+    let mut st = SymbolTable::new();
+    st.set("Param.if", 1i64).unwrap();
+    for (i, name) in ["af", "bf", "cf", "df", "ef"].iter().enumerate() {
+        st.set(&format!("Param.{name}"), 10i64 << i).unwrap();
+    }
+    st.set("Param.ff", 1000i64).unwrap();
+    let expr = "Param.if + Param.af + Param.bf + Param.cf + Param.df + Param.ef + Param.\u{fb00}";
+    let parsed = ParsedExpression::new(expr).unwrap();
+    assert!(parsed.accessed_symbols().contains("Param.ff"));
+    assert_eq!(
+        parsed.evaluate(&st).unwrap().to_display_string(),
+        (1 + 10 + 20 + 40 + 80 + 160 + 1000).to_string()
+    );
+}
+
+#[test]
+fn keyword_placeholder_avoids_normalized_bare_names() {
+    // Guard: a bare first segment is never mapped back, so this holds
+    // whichever placeholder is chosen. A comprehension variable
+    // written in fullwidth is the name `af`, the first-choice placeholder
+    // for `if`, and the variable and the keyword attribute must stay apart.
+    let mut st = SymbolTable::new();
+    st.set("Param.if", 3i64).unwrap();
+    let parsed =
+        ParsedExpression::new("[\u{ff41}\u{ff46} for \u{ff41}\u{ff46} in [1, 2]] + [Param.if]")
+            .unwrap();
+    assert_eq!(
+        parsed.local_bindings().iter().collect::<Vec<_>>(),
+        [&"af".to_string()]
+    );
+    assert_eq!(
+        parsed.evaluate(&st).unwrap().to_display_string(),
+        "[1, 2, 3]"
+    );
+}
+
+// Regression for openjd-rs#333: once the 26 first-letter candidates were
+// taken, the placeholder fell back to an all-`x` name that was never checked,
+// so `Param.xx` was read as `Param.if` and this gave `[1, 1, 52]`.
+#[test]
+fn keyword_placeholder_fallback_is_checked() {
+    let letters: String = ('a'..='z').map(|c| format!("{c}f")).collect();
+    let expr = format!("[Param.if, Param.xx, len('{letters}')]");
+    let mut st = SymbolTable::new();
+    st.set("Param.if", 1i64).unwrap();
+    st.set("Param.xx", 2i64).unwrap();
+    let parsed = ParsedExpression::new(&expr).unwrap();
+    let mut symbols: Vec<_> = parsed.accessed_symbols().iter().cloned().collect();
+    symbols.sort();
+    assert_eq!(symbols, ["Param.if", "Param.xx"]);
+    assert_eq!(
+        parsed.evaluate(&st).unwrap().to_display_string(),
+        "[1, 2, 52]"
+    );
+}
+
+#[test]
+fn keyword_placeholder_search_exhaustion_is_an_error() {
+    // Every two-character identifier the parser accepts, used as an
+    // attribute, leaves no placeholder for `if`. That is an error, never a
+    // placeholder that collides with one of them.
+    let first = ('a'..='z').chain('A'..='Z').chain(['_']);
+    let rest: Vec<char> = ('a'..='z')
+        .chain('A'..='Z')
+        .chain('0'..='9')
+        .chain(['_'])
+        .collect();
+    let mut attrs = Vec::new();
+    // The two-letter keywords (`as`, `if`, `in`, `is`, `or`) would be
+    // renamed themselves, so they are left out.
+    let keywords = ["as", "if", "in", "is", "or"];
+    for a in first {
+        for &b in &rest {
+            let name = format!("{a}{b}");
+            if !keywords.contains(&name.as_str()) {
+                attrs.push(format!("Y.{name}"));
+            }
+        }
+    }
+    let all = attrs.join(",");
+    let expr = format!("[{all}, X.if]");
+    assert!(expr.len() <= openjd_expr::MAX_PARSE_INPUT_LEN);
+    let err = match ParsedExpression::new(&expr) {
+        Ok(_) => panic!("expected an error, got a parsed expression"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err.message(),
+        "Cannot parse the attribute 'if': the expression uses nearly every \
+         2-character name, so the keyword can't be renamed for parsing"
+    );
+    // The error points at the keyword.
+    let at = expr.len() - "if]".len();
+    assert_eq!(err.expr(), Some(expr.as_str()));
+    assert_eq!(
+        (err.col_offset(), err.end_col_offset()),
+        (Some(at), Some(at + 2))
+    );
+    // Names with a digit or an uppercase letter count: with all of those
+    // left out, there are free names again.
+    for keep in [
+        |n: &str| !n.chars().any(|c| c.is_ascii_digit()),
+        |n: &str| !n.chars().any(|c| c.is_ascii_uppercase()),
+    ] {
+        let some: Vec<&str> = attrs
+            .iter()
+            .map(String::as_str)
+            .filter(|a| keep(&a[2..]))
+            .collect();
+        let expr = format!("[{}, X.if]", some.join(","));
+        let parsed = ParsedExpression::new(&expr).unwrap();
+        assert!(parsed.accessed_symbols().contains("X.if"));
+        assert_eq!(parsed.accessed_symbols().len(), some.len() + 1);
+    }
+    // One identifier fewer leaves a free placeholder, and it is not one the
+    // expression uses.
+    let expr = format!("[{}, X.if]", attrs[1..].join(","));
+    let parsed = ParsedExpression::new(&expr).unwrap();
+    assert!(parsed.accessed_symbols().contains("X.if"));
+    assert_eq!(parsed.accessed_symbols().len(), attrs.len());
 }
 
 #[test]
@@ -409,12 +602,51 @@ fn octal_upper() {
     assert_eq!(eval("0O52").to_display_string(), "42");
 }
 #[test]
+fn radix_prefix_without_digits_rejected() {
+    // ruff's lexer reports these as the Debug form of Rust's ParseIntError
+    // (`ParseIntError { kind: Empty }`); openjd-expr names the literal.
+    assert_err(
+        "0x",
+        &[
+            "Syntax error: invalid hexadecimal literal\n",
+            "  0x\n",
+            "  ^~",
+        ],
+    );
+    assert_err(
+        "0O",
+        &["Syntax error: invalid octal literal\n", "  0O\n", "  ^~"],
+    );
+    assert_err(
+        "0b1 + 0B",
+        &[
+            "Syntax error: invalid binary literal\n",
+            "  0b1 + 0B\n",
+            "        ^~",
+        ],
+    );
+}
+#[test]
 fn old_octal_rejected() {
-    assert_err("0777", &["Syntax error: leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers\n"]);
+    assert_err(
+        "0777",
+        &[
+            "Syntax error: Invalid decimal integer literal\n",
+            "  0777\n",
+            "  ^~~~",
+        ],
+    );
 }
 #[test]
 fn leading_zero_rejected() {
-    assert_err("007", &["Syntax error: leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers\n"]);
+    assert_err(
+        "007",
+        &[
+            "Syntax error: Invalid decimal integer literal\n",
+            "  007\n",
+            "  ^~~",
+        ],
+    );
 }
 #[test]
 fn double_zero() {
@@ -450,11 +682,25 @@ fn underscore_start_is_var() {
 }
 #[test]
 fn underscore_end_rejected() {
-    assert_err("123_", &["Syntax error: invalid decimal literal"]);
+    assert_err(
+        "123_",
+        &[
+            "Syntax error: Unexpected token at the end of an expression\n",
+            "  123_\n",
+            "     ^",
+        ],
+    );
 }
 #[test]
 fn double_underscore_rejected() {
-    assert_err("1__000", &["Syntax error: invalid decimal literal"]);
+    assert_err(
+        "1__000",
+        &[
+            "Syntax error: Unexpected token at the end of an expression\n",
+            "  1__000\n",
+            "   ^~~~~",
+        ],
+    );
 }
 #[test]
 fn underscore_after_hex_prefix() {
@@ -510,7 +756,14 @@ fn underscore_exponent() {
 }
 #[test]
 fn underscore_adj_decimal_rejected() {
-    assert_err("1_.5", &["Syntax error: invalid decimal literal"]);
+    assert_err(
+        "1_.5",
+        &[
+            "Syntax error: Unexpected token at the end of an expression\n",
+            "  1_.5\n",
+            "   ^",
+        ],
+    );
 }
 #[test]
 fn underscore_after_decimal_rejected() {
@@ -518,11 +771,25 @@ fn underscore_after_decimal_rejected() {
 }
 #[test]
 fn underscore_adj_exponent_rejected() {
-    assert_err("1_e10", &["Syntax error: invalid decimal literal"]);
+    assert_err(
+        "1_e10",
+        &[
+            "Syntax error: Unexpected token at the end of an expression\n",
+            "  1_e10\n",
+            "   ^~~~",
+        ],
+    );
 }
 #[test]
 fn underscore_after_exponent_rejected() {
-    assert_err("1e_10", &["Syntax error: invalid decimal literal"]);
+    assert_err(
+        "1e_10",
+        &[
+            "Syntax error: Unexpected token at the end of an expression\n",
+            "  1e_10\n",
+            "   ^~~~",
+        ],
+    );
 }
 
 // === TestUnsupportedPythonFeatures ===

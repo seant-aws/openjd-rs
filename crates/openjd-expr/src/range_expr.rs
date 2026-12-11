@@ -121,11 +121,10 @@ impl From<RangeExprError> for ExpressionError {
 /// `end`.
 ///
 /// Fields are private to protect the construction invariants that
-/// `len_u64()`, iteration, and indexing arithmetic rely on: `start <= end`,
-/// `step > 0`, `end - start` is a multiple of `step`, no value or step is
-/// `i64::MIN`, and the progression has at most [`MAX_RANGE_EXPR_LEN`]
-/// values. Deserialization re-validates through [`IntRange::new`]. Read
-/// access is via the accessor methods.
+/// `len()`, iteration, and indexing arithmetic rely on: `start <= end`,
+/// `step > 0`, `end - start` is a multiple of `step`, and the progression
+/// has at most [`MAX_RANGE_EXPR_LEN`] values. Deserialization re-validates
+/// through [`IntRange::new`]. Read access is via the accessor methods.
 ///
 /// Each `<Int>`, `<Range>`, or `<SkipRange>` element of a range expression
 /// is one `IntRange`. A [`RangeExpr`] stores the runs of its canonical form
@@ -159,21 +158,11 @@ impl<'de> serde::Deserialize<'de> for IntRange {
 /// also leaves the high bit of the packed length field free for the
 /// contiguous display flag.
 ///
-/// Values themselves may be any `i64` except `i64::MIN` (see
-/// `specs/expr/range-expr.md`, Value bounds), so a range like
-/// `"-9223372036854775807,9223372036854775807"` is accepted while
-/// `"-9223372036854775807-9223372036854775807"` (2^64 - 1 values) is not.
+/// Values themselves may be any `i64` (see `specs/expr/range-expr.md`,
+/// Value bounds), so a range like
+/// `"-9223372036854775808,9223372036854775807"` is accepted while
+/// `"-9223372036854775808-9223372036854775807"` (2^64 values) is not.
 pub const MAX_RANGE_EXPR_LEN: u64 = i64::MAX as u64;
-
-/// Validate one range endpoint, step, or value: everything except
-/// `i64::MIN`, whose negation overflows, is accepted.
-fn check_range_value(v: i64) -> Result<(), ExpressionError> {
-    if v == i64::MIN {
-        Err(ExpressionError::integer_overflow())
-    } else {
-        Ok(())
-    }
-}
 
 /// The error for a range expression with more than [`MAX_RANGE_EXPR_LEN`]
 /// values.
@@ -191,8 +180,8 @@ fn too_many_runs(runs: usize) -> ExpressionError {
     ))
 }
 
-// Arithmetic note: with values in (i64::MIN, i64::MAX] the span `end -
-// start` reaches 2^64 - 2, which overflows i64 but fits u64. Spans and
+// Arithmetic note: with values in [i64::MIN, i64::MAX] the span `end -
+// start` reaches 2^64 - 1, which overflows i64 but fits u64. Spans and
 // offsets are therefore computed with `abs_diff` (u64) and applied with
 // `wrapping_add_unsigned`/`wrapping_sub_unsigned`; each such result is a
 // value of the progression, so it is in range and the wrapping is exact.
@@ -201,16 +190,18 @@ impl IntRange {
     /// After construction, `start <= end`, `step > 0`, and `end` is the
     /// last value of the progression (so `"1-10:4"` has `end` 9).
     ///
-    /// Returns an error for a zero step, a direction/step mismatch, an
-    /// endpoint or step of `i64::MIN` (integer overflow), or more than
-    /// [`MAX_RANGE_EXPR_LEN`] values.
+    /// Returns an error for a zero step, a direction/step mismatch, a step
+    /// of `i64::MIN` (integer overflow: its magnitude, 2^63, is not an
+    /// `i64`), or more than [`MAX_RANGE_EXPR_LEN`] values.
     pub fn new(start: i64, end: i64, step: i64) -> Result<Self, ExpressionError> {
         if step == 0 {
             return Err(ExpressionError::parse_error("Range: step must not be zero"));
         }
-        check_range_value(start)?;
-        check_range_value(end)?;
-        check_range_value(step)?;
+        // The step is stored as its magnitude, which for i64::MIN does not
+        // fit an i64.
+        if step == i64::MIN {
+            return Err(ExpressionError::integer_overflow());
+        }
         if step > 0 && start > end {
             return Err(ExpressionError::parse_error(
                 "Range: a descending range must have a negative step",
@@ -248,8 +239,7 @@ impl IntRange {
         }
     }
 
-    /// The one-value range `value`. The caller guarantees `value` is not
-    /// `i64::MIN`.
+    /// The one-value range `value`.
     fn single(value: i64) -> Self {
         Self {
             start: value,
@@ -258,24 +248,18 @@ impl IntRange {
         }
     }
 
-    /// Number of integers in this range.
+    /// Number of integers in this range, at most [`MAX_RANGE_EXPR_LEN`].
     ///
-    /// Exact on 64-bit targets, where a count (at most
-    /// [`MAX_RANGE_EXPR_LEN`]) always fits `usize`. On 32-bit targets a
-    /// larger count clamps to `usize::MAX`.
-    pub fn len(&self) -> usize {
-        usize::try_from(self.len_u64()).unwrap_or(usize::MAX)
-    }
-
-    /// Number of integers in this range as an exact u64, at most
-    /// [`MAX_RANGE_EXPR_LEN`].
-    pub(crate) fn len_u64(&self) -> u64 {
+    /// A `u64` rather than a `usize`, so the count is exact on every
+    /// target: a range is symbolic, and on a 32-bit target such as wasm32
+    /// it can hold more values than a `usize` can count.
+    pub fn len(&self) -> u64 {
         self.end.abs_diff(self.start) / self.step as u64 + 1
     }
 
     /// Returns `true` if the range contains no elements.
     pub fn is_empty(&self) -> bool {
-        self.len_u64() == 0
+        self.len() == 0
     }
 
     /// Test whether `value` is a member of this range.
@@ -294,7 +278,7 @@ impl IntRange {
 
     /// Iterate over all values in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = i64> + '_ {
-        (0..self.len_u64()).map(move |i| self.nth(i))
+        (0..self.len()).map(move |i| self.nth(i))
     }
 
     /// First value in the range (`start <= end` after normalization).
@@ -312,16 +296,11 @@ impl IntRange {
         self.step
     }
 
-    /// Get element by zero-based index, or `None` if out of bounds.
-    pub fn get(&self, index: usize) -> Option<i64> {
-        self.value_at(index as u64)
-    }
-
-    /// Get element by zero-based u64 index, or `None` if out of bounds.
-    /// (u64 rather than usize so symbolic offsets beyond the pointer
-    /// width still resolve on 32-bit targets.)
-    pub(crate) fn value_at(&self, index: u64) -> Option<i64> {
-        if index < self.len_u64() {
+    /// Get element by zero-based index, or `None` if out of bounds. The
+    /// index is a `u64` like [`IntRange::len`], so every value is
+    /// reachable on 32-bit targets too.
+    pub fn get(&self, index: u64) -> Option<i64> {
+        if index < self.len() {
             Some(self.nth(index))
         } else {
             None
@@ -335,7 +314,7 @@ impl IntRange {
 /// values), this is the run as the canonical form writes it.
 impl std::fmt::Display for IntRange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let len = self.len_u64();
+        let len = self.len();
         if len == 1 {
             write!(f, "{}", self.start)
         } else if len == 2 {
@@ -463,7 +442,7 @@ fn capped_canonical_runs(progressions: &[IntRange]) -> (Vec<IntRange>, usize) {
             runs.push(run);
         }
     };
-    let last_offset = |p: usize| progressions[p].len_u64() - 1;
+    let last_offset = |p: usize| progressions[p].len() - 1;
     let value = |p: usize, o: u64| progressions[p].nth(o);
     let next = |p: usize, o: u64| -> Option<(usize, u64)> {
         if o < last_offset(p) {
@@ -482,7 +461,7 @@ fn capped_canonical_runs(progressions: &[IntRange]) -> (Vec<IntRange>, usize) {
             break;
         };
         // Values increase, so this is the difference itself. It can exceed
-        // i64::MAX (for -i64::MAX and i64::MAX), but not u64::MAX.
+        // i64::MAX, up to u64::MAX (for i64::MIN and i64::MAX).
         let step = value(second.0, second.1).abs_diff(first);
         let (mut end_p, mut end_o) = second;
         let mut length: u64 = 2;
@@ -505,7 +484,7 @@ fn capped_canonical_runs(progressions: &[IntRange]) -> (Vec<IntRange>, usize) {
             }
         }
         if length >= 3 {
-            // Three values span 2 * step <= 2^64 - 2, so the step of a run
+            // Three values span 2 * step <= 2^64 - 1, so the step of a run
             // of three or more values fits i64.
             emit(IntRange {
                 start: first,
@@ -572,14 +551,10 @@ impl RangeExpr {
     /// as `"1,2-6:2"` where Python's `from_list` writes `"1,2,4,6"`.
     ///
     /// Runs in O(n log n) for the sort, then O(n) to find the runs of the
-    /// canonical form. Returns an integer-overflow error if any value is
-    /// `i64::MIN`, and an error if the canonical form has more than
+    /// canonical form. Returns an error if the canonical form has more than
     /// [`MAX_RANGE_EXPR_CHUNKS`] runs (for example 50,001 values no three
     /// of which, consecutive in sorted order, are equally spaced).
     pub fn from_values(mut values: Vec<i64>) -> Result<Self, ExpressionError> {
-        for v in &values {
-            check_range_value(*v)?;
-        }
         values.sort_unstable();
         values.dedup();
         // A Vec holds at most isize::MAX values, within MAX_RANGE_EXPR_LEN.
@@ -630,7 +605,7 @@ impl RangeExpr {
         let mut total: u64 = 0;
         for r in &ranges {
             total = total
-                .checked_add(r.len_u64())
+                .checked_add(r.len())
                 .filter(|&t| t <= MAX_RANGE_EXPR_LEN)
                 .ok_or_else(too_many_values)?;
         }
@@ -639,19 +614,26 @@ impl RangeExpr {
         Self::from_increasing(&ranges)
     }
 
-    /// Total number of integers across all sub-ranges.
+    /// Total number of integers across all sub-ranges, at most
+    /// [`MAX_RANGE_EXPR_LEN`], so it also converts to `i64` exactly.
     ///
-    /// Exact on 64-bit targets. (On 32-bit targets a count above
-    /// usize::MAX clamps; index arithmetic internally uses the exact
-    /// u64 count via the crate-private `len_u64`.)
-    pub fn len(&self) -> usize {
-        usize::try_from(self.length & LENGTH_MASK).unwrap_or(usize::MAX)
+    /// A `u64` rather than a `usize`, so the count is exact on every
+    /// target: a range expression is symbolic, and on a 32-bit target such
+    /// as wasm32 it can hold more values than a `usize` can count (for
+    /// example `"1-5000000000"`). Convert with `usize::try_from` only where
+    /// the values are materialized.
+    pub fn len(&self) -> u64 {
+        self.length & LENGTH_MASK
     }
 
-    /// Exact total number of integers across all sub-ranges as u64, at
-    /// most [`MAX_RANGE_EXPR_LEN`], so it also converts to i64 exactly.
-    pub(crate) fn len_u64(&self) -> u64 {
-        self.length & LENGTH_MASK
+    /// [`len`](Self::len) as a `usize` for charging an operation or memory
+    /// budget, saturating at `usize::MAX`. Budgets are `usize`, and a count
+    /// that does not fit one (on a 32-bit target) saturates the charge,
+    /// which the evaluator treats as over every limit, `usize::MAX`
+    /// included; wrapping or truncating would let it through. Not a count:
+    /// use `len` for that.
+    pub(crate) fn len_saturating(&self) -> usize {
+        saturating_count(self.len(), usize::MAX)
     }
 
     /// Returns `true` if the range expression contains no elements.
@@ -670,7 +652,7 @@ impl RangeExpr {
     /// O(log m) via the cumulative table (mirrors Python's bisect on
     /// `_range_length_indices`).
     pub(crate) fn value_at(&self, idx: u64) -> Option<i64> {
-        if idx >= self.len_u64() {
+        if idx >= self.len() {
             return None;
         }
         let range_idx = self.cumulative_lengths.partition_point(|&cum| cum <= idx);
@@ -679,14 +661,14 @@ impl RangeExpr {
         } else {
             idx - self.cumulative_lengths[range_idx - 1]
         };
-        self.ranges[range_idx].value_at(offset)
+        self.ranges[range_idx].get(offset)
     }
 
     /// Get element by index (supports negative indexing like Python).
     pub fn get(&self, index: i64) -> Option<i64> {
-        // Counts are at most i64::MAX, so len_u64 as i64 is exact.
+        // Counts are at most i64::MAX, so len() as i64 is exact.
         let idx = if index < 0 {
-            index + self.len_u64() as i64
+            index + self.len() as i64
         } else {
             index
         };
@@ -758,7 +740,7 @@ impl RangeExpr {
         // like `offset + step` can reach ~2^64 for a user-supplied step
         // near i64::MAX. A step beyond total_len selects only the start
         // index, so clamp it — that also keeps `k * step` bounded.
-        let total_len = self.len_u64() as i64;
+        let total_len = self.len() as i64;
         let start = start.clamp(0, total_len) as u64;
         let stop = stop.clamp(0, total_len) as u64;
         let step = step.min(total_len.max(1)) as u64;
@@ -780,7 +762,7 @@ impl RangeExpr {
             if cum_start >= stop {
                 break;
             }
-            let r_len = r.len_u64();
+            let r_len = r.len();
             let cum_end = cum_start + r_len; // exclusive end of this sub-range's global indices
 
             // The slice selects global indices start, start+step, ...;
@@ -847,11 +829,17 @@ impl RangeExpr {
     }
 }
 
+/// `n` as a `T` whose largest value is `max`, saturating at `max`. The
+/// width is a parameter so a 32-bit `usize` can be tested on any host.
+fn saturating_count<T: TryFrom<u64>>(n: u64, max: T) -> T {
+    T::try_from(n).unwrap_or(max)
+}
+
 fn build_cumulative(ranges: &[IntRange]) -> Vec<u64> {
     let mut cum = Vec::with_capacity(ranges.len());
     let mut total = 0u64;
     for r in ranges {
-        total += r.len_u64();
+        total += r.len();
         cum.push(total);
     }
     cum
@@ -863,7 +851,7 @@ fn build_cumulative(ranges: &[IntRange]) -> Vec<u64> {
 /// `<N>-<M>` instead. O(number of runs).
 impl std::fmt::Display for RangeExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let len = self.len_u64();
+        let len = self.len();
         if self.length & CONTIGUOUS_BIT != 0 && len > 0 {
             let first = self.ranges[0].start;
             let last = self.ranges[self.ranges.len() - 1].end;
@@ -1024,8 +1012,8 @@ fn parse_integer(expr: &str, pos: &mut usize) -> Result<i64, ExpressionError> {
         )));
     }
 
-    let negative = bytes[*pos] == b'-';
-    if negative {
+    let sign_start = *pos;
+    if bytes[*pos] == b'-' {
         *pos += 1;
     }
 
@@ -1040,17 +1028,63 @@ fn parse_integer(expr: &str, pos: &mut usize) -> Result<i64, ExpressionError> {
         *pos += 1;
     }
 
+    // Parse the sign with the digits, so that -2^63 (i64::MIN), whose
+    // digits alone overflow i64, is read too.
     let num_str = &expr[start..*pos];
-    let value: i64 = num_str.parse().map_err(|_| {
+    expr[sign_start..*pos].parse().map_err(|_| {
         ExpressionError::parse_error(format!("Invalid integer '{num_str}' in '{expr}'"))
-    })?;
-
-    Ok(if negative { -value } else { value })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Counts beyond a 32-bit usize ──
+    //
+    // `len()` is a u64 on every target. These ranges hold more values than
+    // a 32-bit usize (wasm32) can count, and are built from text, so
+    // nothing lists their values.
+
+    #[test]
+    fn len_is_exact_beyond_2_pow_32() {
+        let r = "1-5000000000".parse::<RangeExpr>().unwrap();
+        assert_eq!(r.len(), 5_000_000_000);
+        let r = "1-4294967296".parse::<RangeExpr>().unwrap();
+        assert_eq!(r.len(), 1 << 32);
+        assert_eq!(r.ranges()[0].len(), 1 << 32);
+        assert_eq!(r.get((1 << 32) - 1), Some(4_294_967_296));
+        assert_eq!(r.ranges()[0].get((1 << 32) - 1), Some(4_294_967_296));
+        assert_eq!(r.ranges()[0].get(1 << 32), None);
+    }
+
+    #[test]
+    fn int_range_is_never_empty() {
+        // An IntRange holds at least its start value.
+        assert!(!IntRange::new(1, 1, 1).unwrap().is_empty());
+        assert!(!IntRange::new(1, 4_294_967_296, 1).unwrap().is_empty());
+        assert_eq!(IntRange::new(1, 1, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn saturating_count_saturates_at_a_32_bit_width() {
+        // A count that a 32-bit usize cannot hold saturates rather than
+        // wrapping: 2^32 would wrap to 0 and 5e9 to 705032704.
+        assert_eq!(saturating_count(1 << 32, u32::MAX), u32::MAX);
+        assert_eq!(saturating_count(5_000_000_000, u32::MAX), u32::MAX);
+        assert_eq!(saturating_count(u64::from(u32::MAX), u32::MAX), u32::MAX);
+        assert_eq!(saturating_count(4_294_967_294, u32::MAX), 4_294_967_294);
+        assert_eq!(saturating_count(5_000_000_000, u64::MAX), 5_000_000_000);
+    }
+
+    #[test]
+    fn len_saturating_on_this_target() {
+        let r = "1-5000000000".parse::<RangeExpr>().unwrap();
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(r.len_saturating(), usize::MAX);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(r.len_saturating() as u64, 5_000_000_000);
+    }
 
     #[test]
     fn simple_range() {
@@ -1370,34 +1404,86 @@ mod tests {
     }
 
     #[test]
-    fn i64_min_rejected() {
-        // i64::MIN is the one excluded value: as an endpoint, a step, or a
-        // list value.
+    fn i64_min_accepted_as_a_value_and_an_endpoint() {
+        let min = i64::MIN;
+        // As a start, with a step that the span is a multiple of.
+        let r = IntRange::new(min, min + 4, 2).unwrap();
+        assert_eq!(r.iter().collect::<Vec<_>>(), vec![min, min + 2, min + 4]);
+        assert!(r.contains(min));
+        assert!(!r.contains(min + 1));
+        // As the end of a descending range: it becomes the start.
+        let r = IntRange::new(min + 2, min, -2).unwrap();
+        assert_eq!((r.start(), r.end(), r.step()), (min, min + 2, 2));
+        // An end of i64::MIN that the step reaches after 2^62 steps.
+        let r = IntRange::new(0, min, -2).unwrap();
+        assert_eq!((r.start(), r.end(), r.len()), (min, 0, (1 << 62) + 1));
+        assert_eq!(r.get(1), Some(min + 2));
+        // The whole domain, span 2^64 - 1, with step i64::MAX: three values.
+        let r = IntRange::new(min, i64::MAX, i64::MAX).unwrap();
+        assert_eq!(r.iter().collect::<Vec<_>>(), vec![min, -1, i64::MAX - 1]);
+        // As a list value.
+        let r = RangeExpr::from_values(vec![1, min]).unwrap();
+        assert_eq!(r.to_vec(), vec![min, 1]);
+        assert_eq!(r.to_string(), "-9223372036854775808,1");
+    }
+
+    #[test]
+    fn i64_min_step_rejected() {
+        // Normalizing a step of i64::MIN to its positive magnitude, 2^63,
+        // overflows: rejected whether the progression has one value or two.
         let overflow = "Integer overflow: result is outside the 64-bit signed range";
-        assert_eq!(
-            IntRange::new(i64::MIN, 0, 1).unwrap_err().to_string(),
-            overflow
-        );
         assert_eq!(
             IntRange::new(0, 0, i64::MIN).unwrap_err().to_string(),
             overflow
         );
-        // An end of i64::MIN, even one the step would not reach.
         assert_eq!(
-            IntRange::new(0, i64::MIN, -2).unwrap_err().to_string(),
-            overflow
-        );
-        assert_eq!(
-            IntRange::new(i64::MIN + 2, i64::MIN, -2)
+            IntRange::new(0, i64::MIN, i64::MIN)
                 .unwrap_err()
                 .to_string(),
             overflow
         );
+    }
+
+    #[test]
+    fn i64_min_counts_like_any_other_value() {
+        // From i64::MIN the most values a progression can hold, i64::MAX,
+        // end at -2; one more is too many, and so is the whole domain.
+        let min = i64::MIN;
+        let r = IntRange::new(min, -2, 1).unwrap();
+        assert_eq!(r.len(), MAX_RANGE_EXPR_LEN);
+        assert_eq!(r.get(MAX_RANGE_EXPR_LEN - 1), Some(-2));
+        let too_many = "Range expression has too many values; the maximum is 9223372036854775807";
+        assert_eq!(IntRange::new(min, -1, 1).unwrap_err().to_string(), too_many);
         assert_eq!(
-            RangeExpr::from_values(vec![1, i64::MIN])
+            IntRange::new(min, i64::MAX, 1).unwrap_err().to_string(),
+            too_many
+        );
+    }
+
+    #[test]
+    fn leading_plus_rejected() {
+        // An `<Int>` is written in base 10 with an optional `-`; the sign
+        // scan, not the integer parser, decides what a sign is.
+        for text in ["+5", "1-+5", "1-5:+2"] {
+            assert_eq!(
+                text.parse::<RangeExpr>().unwrap_err().to_string(),
+                format!("Expected integer in '{text}'"),
+            );
+        }
+    }
+
+    #[test]
+    fn i64_min_parses() {
+        let r: RangeExpr = "-9223372036854775808".parse().unwrap();
+        assert_eq!(r.to_vec(), vec![i64::MIN]);
+        assert_eq!(r.to_string(), "-9223372036854775808");
+        // One past it is still an invalid integer.
+        assert_eq!(
+            "-9223372036854775809"
+                .parse::<RangeExpr>()
                 .unwrap_err()
                 .to_string(),
-            overflow
+            "Invalid integer '9223372036854775809' in '-9223372036854775809'"
         );
     }
 
@@ -1417,7 +1503,7 @@ mod tests {
         // Span 2^64 - 2, step i64::MAX: three values.
         let max = i64::MAX;
         let r = IntRange::new(-max, max, max).unwrap();
-        assert_eq!(r.len_u64(), 3);
+        assert_eq!(r.len(), 3);
         assert_eq!(r.iter().collect::<Vec<_>>(), vec![-max, 0, max]);
         assert!(r.contains(0));
         assert!(!r.contains(1));

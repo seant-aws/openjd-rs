@@ -38,7 +38,7 @@ pub struct FunctionEntry {
 }
 
 pub struct FunctionLibrary {
-    functions: HashMap<String, Vec<FunctionEntry>>,
+    functions: HashMap<String, Arc<Vec<FunctionEntry>>>,
 }
 ```
 
@@ -85,10 +85,10 @@ pub trait EvalContext {
 ```
 
 `get_or_compile_regex` has a default implementation that compiles the pattern on every
-call via `RegexBuilder` with a 1 MiB compiled-program size limit (to defend against
-adversarial patterns). The evaluator overrides it with a caching version that stores
-compiled regexes for reuse across repeated calls with the same pattern — the cache
-is per-evaluation, not global.
+call via `RegexBuilder` with a **1 MiB compiled-program size limit** (to defend against
+adversarial NFA patterns). The evaluator overrides it with a caching version that charges
+each cached entry to the memory budget and caps the cache at 32 entries — see the
+evaluator spec's Regex Cache section for the full bounding design.
 
 The evaluator implements `EvalContext` directly. This trait boundary prevents function
 implementations from calling evaluation methods (like `evaluate` or `dispatch`),
@@ -206,7 +206,7 @@ The following function families use this pattern:
 let mut lib = FunctionLibrary::new();
 
 // Plain function pointer
-lib.register("abs", ExprType::signature(vec![ExprType::INT], ExprType::INT), abs_int);
+lib.register("abs", ExprType::signature(vec![ExprType::INT], ExprType::INT)?, abs_int);
 
 // From spec notation string (convenient for bulk registration)
 lib.register_sig("abs", "(int) -> int", abs_int);
@@ -310,8 +310,8 @@ nothing to `int`.
 
 An overload with a `list[nulltype]` parameter (this one, `sum(list[nulltype])`,
 `min`/`max(list[nulltype])`, `flatten(list[nulltype])`, `join(list[nulltype],
-string)`, …) specializes a general overload for the empty list. Signature
-matching lets an argument of unknown element type (`list[T3]`, `list[any]`,
+string)`, `path(list[nulltype])`, …) specializes a general overload for the
+empty list. Signature matching lets an argument of unknown element type (`list[T3]`, `list[any]`,
 `any`) match it, but at run time only an empty list selects it, so for the
 type-only dispatch above (and `derive_return_type`) it applies only to an
 argument whose type is exactly `list[nulltype]`; any other argument may be
@@ -325,7 +325,17 @@ honors that flag in phase 2 by declining to coerce arg 0. Ordinary function call
 carry no such flag and coerce all arguments uniformly.
 
 If no match is found, the error message includes:
-- The function name (using operator symbols for dunders: `__add__` → `+`)
+- The function name (using operator symbols for dunders: `__add__` → `+`). A
+  subscript or slice, which users write as `x[i]` or `x[a:b:c]`, never names
+  `__getitem__` or its arity: `FunctionLibrary::subscript_error_message` gives
+  `Cannot subscript type int` when no signature of the call's arity takes the
+  receiver, and otherwise names the index or bounds that do not fit
+  (`Cannot subscript type list[int] with index of type string`, `Cannot
+  subscript type list[int] with slice bounds of type string, nulltype,
+  nulltype`). The evaluator's receiver check uses the same function, so
+  validation and a run make the same decision and, for a receiver and index
+  of one type each, give the same message (`specs/expr/evaluator.md` lists
+  the union and `any` exceptions).
 - The argument types provided
 - Available signatures for that name
 - "Did you mean?" suggestions via edit distance for unknown function names
@@ -369,9 +379,9 @@ language's non-destructive coercions are honoured when binding `T` from both
 arguments (see "Type variable unification" in type-system.md): `1 in [1.0,
 2.0]`, `1.0 in [1, 2]`, `path(['/a']) in ['/a']` and `1.0 in range_expr('1-3')`
 all evaluate and compare by value, and the empty list `[]` accepts any item
-type. The earlier registration `(list[T1], T2)` matched Python's
-value-equality semantics and let a template whose item type could never match
-pass static validation; it was replaced because the spec's static type checking
+type. The overload is not registered as `(list[T1], T2)`: that would match
+Python's value-equality semantics, but it would let a template whose item type
+can never match pass static validation, and the spec's static type checking
 exists to catch exactly that.
 
 Comparison operands go through the same dispatch when they are unresolved, so
@@ -401,11 +411,16 @@ The library supports type-level queries without evaluation:
 
 ```rust
 // What type does len(list[int]) return?
-lib.derive_return_type("len", &[ExprType::list(ExprType::INT)])  // → Some(ExprType::INT)
+lib.derive_return_type("len", &[ExprType::list(ExprType::INT)?])  // → Ok(Some(ExprType::INT))
 
 // What type is path.name?
-lib.get_property_type(&ExprType::PATH, "name")  // → Some(ExprType::STRING)
+lib.get_property_type(&ExprType::PATH, "name")  // → Ok(Some(ExprType::STRING))
 ```
+
+Both return `Ok(None)` when no signature matches, and
+`ExpressionErrorKind::TypeTooDeep` when the return type would be deeper than
+`MAX_TYPE_DEPTH` (substituting a deep argument type into `list[T1]`; see
+type-system.md § Depth limit).
 
 This is used by the model layer for template validation with unresolved values.
 
@@ -482,11 +497,17 @@ API; the publicly exported entry point is
 ## Caching
 
 The default library skeleton (no host context) is immutable and contains only
-`fn` pointers, so it is `Send + Sync`. A crate-private `LazyLock<FunctionLibrary>`
-holds it; `FunctionLibrary::for_profile` builds on top of it per the profile's
-host-context setting and caches the result in a per-profile `Arc` map keyed
-on the rules-independent portion of the profile (see
-[profile.md § ProfileKey](../../crates/openjd-expr/src/profile.rs)).
+`fn` pointers, so it is `Send + Sync`. A crate-private
+`LazyLock<Arc<FunctionLibrary>>` holds it, built once per process: parsing the
+built-in signatures is a large share of a short `openjd check`. The no-host
+profile bucket is that same `Arc`; `FunctionLibrary::for_profile` derives the
+other buckets from it per the profile's host-context setting and caches the
+result in a per-profile `Arc` map keyed on the rules-independent portion of the
+profile (see [profile.md § ProfileKey](../../crates/openjd-expr/src/profile.rs)).
+Each name's overload list is shared between a library and its clones and copied
+on the first registration that changes it, so deriving a bucket copies the name
+map (its keys and table) while the overload lists stay shared, rather than
+copying every signature.
 
 ```rust
 pub fn for_profile(profile: &ExprProfile) -> Arc<FunctionLibrary>;
@@ -540,6 +561,45 @@ This allows the type checker to verify that calls to host-context functions
 are well-typed without requiring actual rules. The validation stub takes no
 arguments — rules don't matter for a signature-only check.
 
+#### Path format before the host is known
+
+The worker's path format is host state too: whether `C:\a\b` is one path
+component (POSIX) or three (Windows) depends on the worker that runs the
+expression. So a `HostContext::Unresolved` library also returns
+`unresolved[T]` from the functions that read a literal string as a
+filesystem path, even when their arguments are concrete:
+
+| Function | Overloads made unresolved | Result |
+|---|---|---|
+| `path` | every overload (`(string)`, `(list[string])`, and any added later) | `unresolved[path]` |
+| `with_number` | `(string, int) -> string` | `unresolved[string]` |
+
+Everything downstream of such a value is unresolved as well, so a literal
+path in a host-scope field behaves like a `PATH` job parameter, which is
+already unresolved there. A value error on it (`int(path('C:\\a\\5').name)`
+under POSIX, `relative_to` of unrelated paths) is reported when the
+expression runs on the worker rather than at validation. A type error that the
+signatures show (`path('/a').startswith('/')`, `path(1)`) is still reported,
+since the signatures are unchanged; one that depends on a value computed from
+the path, such as a list comprehension filter over `.parts`, is reported at
+run time, as it is for a `PATH` parameter. Folding in one format would
+reject expressions that a worker using the other format runs, and would give
+wrong resolved values and length bounds for them. The other path functions
+take a `path` argument, which is unresolved whenever it comes from a
+literal. A concrete `path` computed in TEMPLATE scope, such as a
+step-level `let` binding, is converted to the worker's format by the session,
+so openjd-model also binds it unresolved in its host-scope check symbol tables
+(see [model validation.md § Path Format](../model/validation.md#path-format));
+`with_number(path, int)` keeps folding a concrete `path`, since the value
+carries its format.
+
+`register_unresolved_host_context_functions` makes these changes with the
+crate-private `FunctionLibrary::make_unresolved(name, matches)`, which
+replaces the implementation of each matching overload and leaves its
+signature alone. TEMPLATE-scope evaluation (`HostContext::None`) and run
+time (`HostContext::WithRules`) keep building concrete paths, in POSIX and
+the worker's format respectively.
+
 ### Low-level primitives
 
 `FunctionLibrary::for_profile` composes internally from two crate-public
@@ -578,8 +638,8 @@ let updated_lib = FunctionLibrary::for_profile(&updated_profile);
 ```
 
 The underlying no-host skeleton is cached and shared across `for_profile`
-calls, so the per-call cost is a `HashMap` clone plus one
-`apply_path_mapping` registration — not a full library rebuild.
+calls, so the per-call cost is a `HashMap` clone (shared overload lists)
+plus one `apply_path_mapping` registration — not a full library rebuild.
 
 ### Host-Context Function Inventory
 
@@ -620,7 +680,23 @@ sections 2.1 (Operators) and 2.2 (Built-in Functions). Key implementation choice
   quotient, which would lose precision for large quotients.
 - **Float floor division** derives its quotient from that remainder before rounding
   toward negative infinity. This avoids flooring an already-rounded direct quotient.
-- **`round()`** uses banker's rounding / round-half-even (§2.2.2)
+- **`round()`** uses banker's rounding / round-half-even (§2.2.2) on the exact value
+  of its input, as Python's `round` does, with no intermediate f64 scaling.
+  `round(x: float)` and `round(x: float, ndigits)` with `ndigits` ≤ 0 return `int`, and
+  a result outside the 64-bit signed range is an integer overflow error. The range is
+  checked on the exact result, so `round(-9223372036854775808.0, -1)`, which is
+  −9223372036854775810, overflows. These `int` results, and `round(x: int, ndigits)`,
+  use exact integer arithmetic on the magnitude in u128 (10^19 exceeds i64), then apply
+  the sign and check the range. A float of at least 2^127 rounds to 0 or overflows,
+  decided by comparing its exact decimal digits with `10^k / 2`. Every i64 rounds to 0
+  when `ndigits` ≤ −20, and every float when `ndigits` ≤ −309.
+- **`round(x, ndigits)` with `ndigits` > 0** returns a `float` whose display keeps
+  `ndigits` decimal places (`round(3.5, 2)` is `3.50`). The exact value is formatted to `ndigits` places
+  (Rust's `{:.n}` rounds the exact value half-to-even) and that text is parsed back,
+  which is CPython's algorithm: `round(2.675, 2)` is `2.67`, because 2.675 is stored
+  just below 2.675. The registered signature is `(float, int) -> float | int`: static
+  typing uses signatures only, so a literal `ndigits` does not narrow the type, and a
+  caller that needs an `int` or a `float` gets the value checked when it evaluates.
 - **String classification** (`isdigit`, `isalpha`, `isalnum`, `isspace`,
   `isupper`, `islower`, §2.2.4) matches Python's `str` methods of the same
   name exactly, not Rust's `char` predicates, which use different Unicode
@@ -659,7 +735,8 @@ sections 2.1 (Operators) and 2.2 (Built-in Functions). Key implementation choice
   strings come from template data where `'1_0'` is more likely a mistake
   than a readability separator, and the implicit string→int/float coercion
   of format-string results and parameter values (`ExprValue::from_str_coerce`)
-  stays ASCII-only.
+  stays ASCII-only in its digits. It trims the same `White_Space` set as
+  `int()`/`float()` around the number.
 - **`title()` and `capitalize()`** (§2.2.4) also match Python exactly.
   `title()` follows CPython's `do_title`: a character is titlecased when the
   previous character is not cased, lowercased otherwise — so digits and
@@ -707,11 +784,41 @@ sections 2.1 (Operators) and 2.2 (Built-in Functions). Key implementation choice
   a trailing newline in Python but is end-of-haystack only in Rust
   (Python's `$` ≈ Rust's `(?:\n?\z)`); the intersection dialect allows `$`,
   so results differ on newline-terminated input.
+- **`re_sub` replacements** are literal text (§2.2.5). `validate_regex_replacement`
+  rejects a group reference (a backslash followed by a digit, `\g<...>`, or `$`
+  followed by a digit or `{`) with "Group references in replacement strings are not
+  supported", and then a
+  control character with "Control characters in replacement strings are not
+  supported (U+0001)", naming the first one. A control character is one in Unicode
+  general category `Cc` (`char::is_control`: U+0000 to U+001F and U+007F to U+009F)
+  other than tab, newline and carriage return, which replacements commonly need. The
+  control-character rule catches a group reference written in a non-raw string:
+  `'\1'` reaches `re_sub` already decoded to U+0001 (openjd-rs#311). The pattern and
+  the input string are not checked.
 - **`repr_sh/cmd/pwsh`** produce shell-safe quoting per platform conventions (§2.2.6).
   `repr_pwsh` renders nested lists as nested array literals, using the unary
   comma for a one-element outer list (`@(,@(1, 2))`) since `@(@(1, 2))`
   flattens in PowerShell. `repr_sh` and `repr_cmd` reject nested lists at
   signature dispatch.
+- **`repr_sh` output contract.** Expression Language §2.2.6 defines `repr_sh`
+  by what a POSIX shell reads back, not by its bytes: unquoted in a command's
+  arguments in a non-interactive shell (the spec lists the cases outside the
+  property), a `string` or `path` (in its string form) is read as exactly one
+  word equal to the input, and a list of N items, quoted and joined with single
+  spaces, as N words in order. An empty string gives `''`, an empty list the
+  empty string, and a NUL anywhere in the input is an evaluation error
+  (`Cannot shell-quote string: ...` or `Cannot shell-quote list: ...`).
+  `bool`, `int`, `float`, `nulltype`, `range_expr`, nested lists and lists of
+  anything other than strings or paths have no signature. Quoting is the `shlex` crate's `try_quote`, which differs in bytes
+  from Python's `shlex.quote` on some inputs, and both conform: `it's` is
+  `"it's"` here and `'it'"'"'s'` in Python, `a\b` is `"a\\b"` here, and
+  `a=b` is `'a=b'` here where Python leaves it bare. The spec requires no
+  particular form, so this crate's bytes may change with the `shlex` crate.
+  `tests/integration/test_repr_sh_shell_words.rs` (Unix only) runs every
+  output through `sh` and checks the words it reads back, over each ASCII
+  character, quotes, expansions, globs, operators, whitespace, non-ASCII
+  input, paths and lists. The byte-level tests in `test_strings.rs` pin the
+  current quoting.
 - **Path operations** are format-aware (POSIX/Windows/URI) without using `std::path` (§2.3)
 - **`path(list[string])` constructor** follows Python `PurePosixPath(*parts)` /
   `PureWindowsPath(*parts)` semantics: an absolute component in the list resets the
@@ -724,6 +831,20 @@ sections 2.1 (Operators) and 2.2 (Built-in Functions). Key implementation choice
   least two characters), all elements are joined with `/` verbatim and no
   normalization is applied — `path(["s3://bucket", "a", "", "b"])` is
   `s3://bucket/a//b`.
+  An empty list of parts is `path('.')` in every format, as `PurePosixPath()`
+  and `PureWindowsPath()` are, so `path([]) / 'a'` is `a`. The `[]` literal
+  and a comprehension that keeps nothing are typed `list[nulltype]` and take
+  the `(list[nulltype]) -> path` overload; an empty `list[string]` value takes
+  `(list[string]) -> path`.
+- **Empty-list overloads stand in for the `list[nulltype]` → `list[T]`
+  coercion.** The 2026-02 Expression Language §1.2.3 makes the empty list
+  coercible to any list type, and §1.2.4 applies coercion to function
+  arguments. Dispatch coerces arguments only INT→FLOAT and PATH→STRING (see
+  [Three-Phase Dispatch](#three-phase-dispatch)), so this crate meets that
+  rule by registering a `list[nulltype]` overload beside every concrete
+  `list[X]` parameter, with the other parameters the same. A unit test in
+  `default_library.rs` checks that none is missing. Without one, `f([])`
+  matches no signature.
 - **Slicing a `range_expr`** returns `range_expr` for positive step, `list[int]` for
   negative step (§2.1.8)
 - **`sum` of an empty `list[float]`** is the float `0.0`, as its

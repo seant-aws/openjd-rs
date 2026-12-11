@@ -203,6 +203,10 @@ there is no silent fallback to string conversion, and no list of lists with
 mixed inner element types (`[[1], ['a']]` is an error, not a
 `list[list[int]]` holding a `list[string]`).
 
+A list of lists whose element type (the join, or `hint_type` for an empty list) is
+already `MAX_TYPE_DEPTH` deep is `TypeTooDeep`: the list would have no type
+(type-system.md § Depth limit). A hint the result does not use is not checked.
+
 Empty list variant selection by `hint_type`:
 
 | `hint_type` | Variant |
@@ -241,7 +245,9 @@ Only one display implementation exists — the duplicate that once lived in
 `repr.rs` let a list-escaping bug survive in two places (openjd-rs#312).
 
 Scalars render as themselves: `null`, `true`/`false`, decimal integers, the
-float's preserved or shortest representation, and strings and paths unquoted.
+float's preserved representation or else `format_float`'s (CPython's `repr`: the fewest
+digits that read back as the same value, the nearest of those, `1e+16` and `1e-05` in
+exponent form), and strings and paths unquoted.
 A `range_expr` renders as its canonical form (Template Schemas §3.4.1.1.1),
 like `"1-9:2"` for `range_expr("1,3,5,7,9")`, or as `<N>-<M>` for a
 `CONTIGUOUS` chunk; see [range-expr.md](range-expr.md#canonical-form-display).
@@ -443,6 +449,10 @@ non-destructive conversions, matching RFC 0005 §"Implicit Type Coercion"
   exactly, e.g. `3.75`, `""`, `"3.1"`)
 - `int`/`string` → `float` (error if the string cannot be parsed, e.g.
   `""`, `"nothing"`)
+- a `string` converted to `int` or `float` may have white space around the
+  number, which is ignored (Expression Language §1.2.3, Template Schemas §7.5):
+  `" 7 "` becomes `7`. Both conversions go through
+  [from_str_coerce](#from_str_coerce), which defines the white space.
 - `string` → `bool`, accepting the same case-insensitive spellings as the
   explicit `bool()` conversion (RFC 0006): `"true"`/`"yes"`/`"on"`/`"1"`
   become `true` and `"false"`/`"no"`/`"off"`/`"0"` become `false` (error
@@ -588,14 +598,24 @@ typed value. Used when binding parameter values from their string representation
 
 | `target_type` | Rule | Example |
 |---|---|---|
-| `int` | `i64::from_str` | `"42"` → `Int(42)`; `"3.0"` → error |
-| `float` | `f64::from_str`, rejecting NaN/Inf | `"3.14"` → `Float(3.14)` with `"3.14"` preserved |
+| `int` | `str::trim`, then `i64::from_str` | `"42"` and `" 42\t"` → `Int(42)`; `"3.0"`, `"4 2"` → error |
+| `float` | `str::trim`, then `f64::from_str`, rejecting NaN/Inf | `"3.14"` → `Float(3.14)` with `"3.14"` preserved; `" 3.14 "` preserves `"3.14"` |
 | `bool` | case-insensitive `true`/`yes`/`on`/`1` vs `false`/`no`/`off`/`0` | `"Yes"` → `Bool(true)` |
 | `string` | identity | `"hi"` → `String("hi")` |
 | `path` | wrap with supplied `path_format` (no parsing) | `"/tmp"` → `Path { value: "/tmp", format }` |
 | `range_expr` | `RangeExpr::from_str` | `"1-10"` → `RangeExpr(1..=10)` |
 | `nulltype` | only `"null"` parses | `"null"` → `Null` |
 | any other | error | — |
+
+For `int` and `float`, white space around the number is ignored, as for the numeric
+strings of Template Schemas §7.5 and the string-to-number coercion of Expression
+Language §1.2.3. The white space is what `str::trim` removes: the characters with the
+Unicode `White_Space` property, which is the set the spec names. It is not CPython's
+`str.isspace` set, which adds U+001C..U+001F; CPython's own `int()` and `float()` reject
+those too (see function-library.md). White space inside the number, or a string of only
+white space, is still an error. Error messages quote the string as given:
+`Cannot convert ' 4 2 ' to int: invalid digit found in string`. The JSON transport
+decoder does not apply this rule (see [JSON Transport Format](#json-transport-format)).
 
 `from_str_coerce` is not a subset of the target-type coercion table above, and the
 two are deliberately distinct: this is the entry point from outside the expression
@@ -629,6 +649,13 @@ display string and scalar values are serialized as JSON strings:
 
 `from_json_transport` takes a `PathFormat` parameter to construct path values with the
 correct format for the receiving process.
+
+Decoding parses a string value as [from_str_coerce](#from_str_coerce) does, except that an
+`int` or `float` value must be the number exactly: the white space a numeric string may
+have around it is not part of the transport format, since `to_json_transport` never writes
+it. `{"type": "int", "value": " 42 "}` is an error
+(`Cannot convert ' 42 ' to int: invalid digit found in string`), in a list and in a
+`SymbolTable` entry too.
 
 ### Shared Format with SerializedSymbolTable
 
@@ -724,7 +751,10 @@ target is accepted for the same reason: the value could resolve to the empty
 list, which coerces to every list type, so element compatibility can only be
 checked once the payload is known. A source and target with no type-level
 coercion rule at all, such as `unresolved[list[int]]` against `int`, is
-rejected during validation.
+rejected during validation. A result type deeper than `MAX_TYPE_DEPTH`, which
+only a target about that deep can produce, is the `TypeTooDeep` error ("Type
+nesting depth exceeded limit (64)"; type-system.md § Depth limit), and the
+evaluator keeps its kind so static typing does not absorb it.
 
 A source constraint may contain unbound type variables. Generic return
 types can leave one unbound when an argument is unresolved — list

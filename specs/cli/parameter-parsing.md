@@ -18,9 +18,11 @@ a `HashMap<String, ExprValue>`.
 openjd run template.yaml -p Frames=1-100 -p OutputDir=/output
 ```
 
-The string is split on the first `=`. The key becomes the parameter name, the value
-becomes an `ExprValue::String`. No type coercion is performed — the model crate's
-`preprocess_job_parameters()` handles type validation and coercion later.
+The whole argument is trimmed, then split on the first `=`. The key becomes the parameter
+name, the value becomes an `ExprValue::String`. No type coercion is performed — the model
+crate's `preprocess_job_parameters()` handles type validation and coercion later. Because of
+the trim, `-p "N= 7x "` reports the value as `' 7x'`; a value in inline JSON or a parameter
+file keeps white space at both ends.
 
 ### Format 2: File Reference
 
@@ -34,6 +36,7 @@ must contain a dictionary mapping parameter names to values. Each value is conve
 `ExprValue` via `json_val_to_expr()`:
 
 - JSON strings → `ExprValue::String`
+- JSON numbers → see [Value Coercion](#value-coercion)
 - All other JSON types → `ExprValue::String(value.to_string())` (stringified)
 
 ### Format 3: Inline JSON
@@ -66,21 +69,46 @@ the model crate's `CallerLimits::max_template_size`.
 
 ### Value Coercion
 
-`json_val_to_expr()` converts all JSON values to `ExprValue::String`:
+`json_val_to_expr()` converts a JSON or YAML value to an `ExprValue`. The model crate's
+parameter preprocessing then coerces it to the parameter's declared type. The caller passes
+the names of the FLOAT parameters the job and environment templates define
+(`float_parameter_names`), because a number given to a FLOAT is read differently:
 
-```rust
-fn json_val_to_expr(v: &serde_json::Value) -> ExprValue {
-    match v {
-        serde_json::Value::String(s) => ExprValue::String(s.clone()),
-        other => ExprValue::String(other.to_string()),
-    }
-}
-```
+- A string is an `ExprValue::String`.
+- Any number given to a FLOAT parameter is an `ExprValue::Float` with no spelling, so it is
+  written the way a computed float is, CPython's `repr` (Expression Language §1.3.4):
+  `{"F": 2}` is `2.0`, `{"F": 1e20}` is `1e+20`, `{"F": 0.00001}` is `1e-05`, and
+  `{"F": 18446744073709551615}` is `1.8446744073709552e+19`. Zero is `0.0`.
+- For any other parameter, a number serde_json reads as a float is an `ExprValue::String`
+  holding its text as Python writes it (`repr(float)`, which is also `str(float)`):
+  `format_float`'s text, but `-0.0` for negative zero. A STRING gets that text, as Python's
+  `str` gives it. An INT or BOOL reads the text, so `{"I": 3.0}` is refused, as `-p I=3.0`
+  is. serde_json reads `-0` (so an INT refuses it; Python accepts it as `0`), and an
+  integer below `i64::MIN` or above `u64::MAX` (written `-9.223372036854776e+18`, which an
+  INT error quotes), as a float.
+- For any other parameter, an integer is an `ExprValue::String` of its digits, so a STRING
+  keeps them and an INT reads them, or quotes them in an error.
+- Anything else (a boolean, `null`, a list, an object) is a string of its JSON text. A list
+  parameter reads that text as JSON, so a number item of a `LIST[FLOAT]` is a float with
+  no spelling too.
 
-This means numeric JSON values like `{"Frames": 100}` become the string `"100"`. The
-model crate's parameter preprocessing handles parsing this string into the correct type
-based on the parameter definition. This matches the Python CLI's behavior where all
-parameter values pass through as strings initially.
+**Divergence from openjd-cli / openjd-model-for-python.** The Python CLI passes the decoded
+value itself, so the differences include:
+
+- A FLOAT value given as a JSON integer is written as the integer (`{"F": 2}` is `2`, not
+  `2.0`); a float is written as `str(float)`, which is `repr`.
+- A STRING given `true` is `True` in Python and `true` here, and one given an integer below
+  `i64::MIN` or above `u64::MAX` keeps its digits in Python.
+- Python refuses a number given to a BOOL, RANGE_EXPR or PATH parameter, which this CLI reads
+  as its text. It refuses a number item of a `LIST[STRING]` and a float item of a
+  `LIST[INT]`; this CLI passes a list as its JSON text, and the model reads a number item of
+  a `LIST[STRING]` as its text and an integral float item of a `LIST[INT]` (`[3.0]`) as the
+  integer.
+- Python reads a YAML parameter file as YAML 1.1, so `F: 1e20` is the string `1e20` there and
+  the number `1e20` here.
+
+A value given as `Key=Value` is always a string: `-p F=2` is the `<floatstring>` `2`, which
+keeps its spelling (Template Schemas §7.5) and is written `2`.
 
 ## Task Parameters (`-t` / `--task-param`)
 
@@ -95,6 +123,9 @@ openjd run template.yaml -t Frame=42 -t Quality=high
 
 - Each argument must contain exactly one `=` with non-empty name and value
 - Duplicate parameter names are errors
+- The whole argument is trimmed before it is split, so `-t "Frame=7 "` gives the value `7`.
+  Coercing the value to its declared type is a separate step
+  ([run.md](run.md#explicit-task-parameters)).
 - All errors are collected and reported together (not fail-fast)
 
 ### Error Accumulation
@@ -129,9 +160,11 @@ openjd run template.yaml --tasks file://tasks.yaml
 ```
 
 The file or inline string must parse to a JSON array of objects. Each object maps parameter
-names to string or numeric values. Numeric values are stringified. YAML task files use strict
-boolean parsing, so shorthand words such as `yes`, `no`, `on`, and `off` remain strings; only
-`true` and `false` are booleans.
+names to string or numeric values. Numeric values are stringified. YAML task files resolve
+booleans, nulls and non-finite floats by the YAML 1.2 Core schema with strict booleans, as
+templates do (see [parsing.md](../model/parsing.md#pass-1-raw-parsing)). Only `true`, `True`, `TRUE`, `false`,
+`False` and `FALSE` are booleans, and a boolean value is rejected. Shorthand words such as
+`yes`, `no`, `on`, and `off`, and other casings such as `tRUE`, remain strings.
 
 ### Validation
 
@@ -206,8 +239,9 @@ The CLI validates extension names against `ModelExtension::ALL` before template 
 
 ## Cross-Module Dependency
 
-`parse_cli_parameters()` lives in `run/params.rs`, is re-exported by the public `run`
-module, and is called by `summary.rs` via `crate::run::parse_cli_parameters()`.
+`parse_cli_parameters()` and `float_parameter_names()` live in `run/params.rs`, are
+re-exported by the public `run` module, and are called by `summary.rs` via
+`crate::run::parse_cli_parameters()` and `crate::run::float_parameter_names()`.
 
 This cross-module dependency exists because both `summary` and `run` need to parse `-p`
 arguments identically. The function could be extracted to a shared module, but with only

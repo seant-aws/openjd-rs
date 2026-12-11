@@ -12,9 +12,12 @@ project was originally ported from Python and the prompts used, see
 
 ## Environment
 
-1. A [Rust toolchain](https://rustup.rs/) (stable channel, MSRV 1.97.0).
+1. A [Rust toolchain](https://rustup.rs/) (stable channel, MSRV 1.98.0).
 2. `cargo` (included with the Rust toolchain).
 3. Nightly rustfmt for formatting checks (`rustup toolchain install nightly`).
+4. Python 3.9 or later for the scripts under `scripts/`. `scripts/mutants.py`
+   needs only the standard library; on Windows, run it as `py -3` or `python`
+   if there is no `python3`.
 
 Linux, macOS, and Windows all work. Some sessions tests require Docker (Linux) or a test
 user account (Windows) — see `specs/sessions/cross-user-testing.md`.
@@ -52,8 +55,9 @@ confirms, and repeat until it comes back clean. The workflows below describe
    in AGENTS.md.
 3. Implement the fix. Update the spec if behavior changed.
 4. Run `cargo clippy --all-features --all-targets --workspace -- -D warnings` and
-   `cargo test --workspace`. These are part of the skill's gate step, which lists
-   the full set.
+   `cargo test --workspace`. These are part of the gate step (step 4) in
+   [`skills/implement-change/SKILL.md`](skills/implement-change/SKILL.md), which
+   lists the full set.
 5. Commit, then let the `implement-change` audit loop run to a clean round. The
    skill commits each implement and fix stage separately, and the branch is
    ready to push once a round comes back clean.
@@ -162,17 +166,43 @@ cargo clippy --all-features --all-targets --workspace -- -D warnings   # lint
 cargo fmt --all                                                        # apply formatting
 cargo doc --no-deps --workspace                                        # docs
 bash scripts/check_public_api.sh                                       # public API listings (--update to regenerate)
-cargo mutants -p openjd-expr -f <file>                                 # mutation testing, scoped to a file
+python3 scripts/mutants.py run --out ../mutants-runs -- -p openjd-expr -f <file>  # mutation testing, scoped to a file
+python3 -m unittest discover -s scripts -p 'test_*.py'                 # tests of the Python scripts
 scripts/coverage.sh                                                    # coverage report
+cargo test --manifest-path fuzz/Cargo.toml --no-default-features       # fuzz replay (its own workspace)
+cargo clippy --manifest-path fuzz/Cargo.toml --no-default-features --lib --tests --examples -- -D warnings  # fuzz lint (as CI; not --all-targets)
+cargo +nightly fmt --manifest-path fuzz/Cargo.toml --all -- --check   # fuzz fmt (`fmt --all` skips fuzz/)
+python3 scripts/check_fuzz_api_coverage.py --generate                  # public-API fuzz coverage (Python 3.11+)
 ```
+
+`fuzz/` is a separate workspace with its own lock: after a dependency update, run
+`scripts/fuzz.sh sync-lock` (CI does this before building). See `fuzz/README.md`.
 
 `scripts/check_public_api.sh` needs a pinned nightly toolchain and
 `cargo-public-api`. The script's header gives the install commands.
 `cargo mutants` needs `cargo install cargo-mutants --locked --version 27.1.0`
-(the version `eval_crate.yml` pins). Run it scoped (`-f`, `--in-diff`): a
-whole crate has thousands of mutants and takes hours.
+(the version `eval_crate.yml` pins). Run it through `scripts/mutants.py`,
+scoped to a diff or a file: a whole crate has thousands of mutants and takes
+hours. The script picks the diff, keeps the copies of the tree on disk,
+reruns earlier mutants by name, applies a time budget and lists what a
+stopped run left untested; quality-criteria §6 "Mutation testing" says which
+diff and budget each audit round uses.
 
 See AGENTS.md for CI jobs, the conformance suite, and S3 integration tests.
+
+### Expansion order checks
+
+The order in which a step parameter space expands into tasks has two checks
+beyond the unit tests: goldens from the Python reference, and a property
+test against a reference enumerator.
+
+```bash
+cargo test -p openjd-model --test integration test_expansion_order   # goldens and property test
+```
+
+The goldens in `crates/openjd-model/tests/fixtures/expansion/` come from the
+Python reference. `scripts/expansion_goldens/generate.py` writes them; its
+header gives the setup and the corpus it reads.
 
 ### `OPENJD_TEST_PYTHON`
 

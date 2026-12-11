@@ -50,12 +50,17 @@ src/
 ```
 build.rs                    # Compiles embedded cross-user helper binary
 helper/                     # Standalone helper binary crate
-├── Cargo.toml              # Independent workspace ([workspace] = {})
+├── Cargo.bundled.toml      # Manifest (copied to Cargo.toml to build); independent workspace
 └── src/
     ├── main.rs             # Shared stdin reader, command dispatch loop
     ├── protocol.rs         # Command/Response JSON serde types
+    ├── framer.rs           # Bounded line framer for child output (both runners)
     ├── runner.rs           # poll(2) loop, child management, cancel handling
-    └── runner_win.rs       # Windows runner (placeholder)
+    ├── runner_win.rs       # Windows runner: spawn, output threads, cancel
+    ├── process_tree.rs     # PID-reuse-safe tree walk, shared with subprocess.rs
+    ├── process_tree_win.rs # Windows snapshot and checked tree kill, shared with subprocess.rs
+    ├── job_object.rs       # Windows kill-on-close Job Object guard
+    └── win32_which.rs      # Windows executable search, shared with win32_locate.rs
 ```
 
 ## Public API Surface
@@ -93,8 +98,13 @@ pub use session_user::{WindowsSessionUser, BadCredentialsError};
 `SessionConfig.cancel_token` accepts an optional `tokio_util::sync::CancellationToken`.
 When provided, all action cancel tokens are created as children of this token via
 `parent.child_token()`. Canceling the parent cascades to all current and future actions
-in the session. This enables the worker agent to cancel an entire session from outside
-the session's async context.
+in the session, including cross-user actions: `run_via_helper` awaits the action's token
+and signals the helper when it fires, unless the responses already queued show the
+command has exited or the helper's stdout has closed ([embedded-cross-user-helper.md § Timeout](embedded-cross-user-helper.md#timeout)). This enables the worker agent to cancel an entire
+session from outside the session's async context. A tokio token can't be reset once
+canceled, so this cancellation is permanent; `Session::clear_ending_only()` refuses with
+`SessionError::SessionCanceled` once it has fired (see
+[session.md § Brittle Sessions](session.md#brittle-sessions)).
 
 ## Data Flow
 
@@ -181,10 +191,14 @@ both platforms:
 - Cross-user subprocess execution: implemented end-to-end — `WindowsSessionUser`
   (password and logon-token modes), the embedded helper binary spawned via
   `CreateProcessWithLogonW`/`CreateProcessAsUserW` (`win32.rs`), CTRL_BREAK notify and
-  Job-Object/`CreateToolhelp32Snapshot` process-tree termination inside the helper
-  (`helper/src/runner_win.rs`)
+  a kill-on-close Job Object inside the helper (`helper/src/runner_win.rs`,
+  `job_object.rs`), and `CreateToolhelp32Snapshot` process-tree termination shared
+  with `subprocess.rs` (`helper/src/process_tree_win.rs`)
 - Win32 helpers: `win32.rs` (logon, user lookup, environment blocks),
-  `win32_permissions.rs` (ACL management), `win32_locate.rs` (executable resolution,
+  `win32_permissions.rs` (ACL management), `win32_remove.rs` (the cleanup removal
+  pass, which deletes what it can and reports what it cannot), `win32_file_locks.rs`
+  (which processes hold those files open, through the Restart Manager),
+  `win32_locate.rs` (executable resolution,
   called from both spawn paths)
 - Temp directory and embedded file permissions: Windows ACL paths implemented
 - Integration testing on Windows: dedicated CI job (`cross-user-windows`) runs the
@@ -207,3 +221,6 @@ reference this section rather than repeating the comparison.
 | Error types | Exceptions (`RuntimeError`, `OSError`) | `SessionError` enum with `thiserror` (`#[non_exhaustive]`) |
 | Callback | `Callable[[str, ActionStatus], None]` | `Box<dyn Fn(&str, &ActionStatus) + Send + Sync>` |
 | Temp directory cleanup | Explicit `cleanup()`, no `__del__` | Explicit `cleanup()` + `Drop` safety net |
+| Brittle sessions | openjd-sessions 0.14.0: a Failed, Canceled or Timeout action moves the session to `READY_ENDING` but doesn't set `_ending_only`, so a later `exit_environment(keep_session_running=True)` returns it to `READY`. That is its only way back to `READY`: it has no `clear_ending_only()`, and once `_ending_only` is set nothing clears it | The action sets `ending_only`, so the session stays `ReadyEnding` whatever `keep_session_running` says. Only an explicit `clear_ending_only()` returns it to `Ready` (see [session.md § Brittle Sessions](session.md#brittle-sessions), issue #287) |
+| Failures before an action starts | A failure after the call's up-front checks (for example an undeserializable `resolved_symtab` or an environment variable that can't be resolved) fails the action and moves the session to `READY_ENDING`; the method returns normally (`enter_environment` returns the identifier) | The same outcome: a `Failed` action status with the error as its message, and `ReadyEnding`. The method also returns the error, as every failed action in `enter_environment`/`exit_environment` does. Rust also fails the action for inputs Python doesn't reject: a job or task parameter value it can't coerce to its declared type, a `PATH` or `LIST[PATH]` value over 32 KiB, and an environment variable value with a NUL byte or over 2048 characters. The `fail_message` wording is Rust's own (for example it doesn't name the environment on a variable-resolution failure), so it isn't byte-for-byte Python's. A pre-start failure fires a `Running` callback before the `Failed` one when it happens after the action is reported `Running` (`run_task` always; `enter_environment`/`exit_environment` for path-mapping and wrap-hook setup), and only `Failed` when it happens before (building the symbol table, resolving `variables`); Python reports only `Failed` for all of them. The NUL-byte case is one where Python does fail, just at the first action that spawns a process rather than at enter (see [session.md § Failures before an action starts](session.md#failures-before-an-action-starts)) |
+| Exit-time symbol table | `exit_environment` fails the action on a `resolved_symtab` it can't deserialize, so the `onExit` doesn't run. With no `resolved_symtab`, it builds the table from scratch, so an `onExit` that uses `Job.Name` fails unless the caller passes the table again, and an environment whose enter failed on its table still runs its `onExit` | If the `resolved_symtab` argument can't build the symbol table, the exit builds it from the table the environment was entered with, logs a warning, and runs the `onExit`. With no argument, the exit uses the table the environment was entered with, so its `onExit` resolves in the same scope as its `onEnter`; an environment whose enter failed on that table fails its exit the same way, and its `onExit` doesn't run (see [session.md § Exit](session.md#exit)) |

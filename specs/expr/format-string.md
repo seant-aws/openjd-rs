@@ -23,9 +23,13 @@ enum Segment {
 
 Every `{{...}}` — whether a bare dotted name like `{{Param.Frame}}` or a full
 expression like `{{Param.X + 1}}` — is parsed into a `ParsedExpression` when
-the format string is constructed. `ParsedExpression::as_name_lookup()` is
-used downstream to distinguish the base-spec case (bare dotted name) from
-complex expressions that require the EXPR extension.
+the format string is constructed. `FormatString::has_complex_expressions()`
+distinguishes the base-spec case (a bare dotted name, Template Schemas §7.3)
+from complex expressions that require the EXPR extension. An interpolation is
+a bare dotted name when `ParsedExpression::as_name_lookup()` finds one and the
+interpolation's text is that name apart from white space between its tokens.
+The AST keeps no parentheses, comments or line continuations, so the text
+check is what makes `{{ (Param.X) }}` a complex expression.
 
 Parsing validates:
 - Matched `{{` and `}}` delimiters
@@ -329,7 +333,15 @@ fs.copy_used_symtab_values(&source_symtab, &mut dest_symtab);
 Copies only the symbol table entries referenced by the format string's expressions from
 `source` into `dest`. Walks each referenced dotted path into the source table, stops at
 the first `Value` entry (since the remainder is property/method access, not a symtab
-key), and copies that value into `dest` at the same path.
+key), and copies that value into `dest` at the same path. A value whose path conflicts with
+an entry already in `dest` (a value at one of its prefixes, or a table at its path) is
+skipped, and `dest` is left as it was. A symbol that resolves to a table is inserted into
+`dest` under the symbol's full text as one key: for a one-segment symbol this replaces
+`dest`'s entry at that name, and a dotted symbol becomes a top-level entry whose name
+contains dots, which `get` does not find (item 18 of §3 of
+`reports/expr-quality-evaluation-report.md`). `openjd-model`'s `filter_symtab_for_step` and
+`filter_symtab_for_environment` start from an empty `dest` and copy only from one
+`source`, where a path is either a value or a table, so no copy they make conflicts.
 
 Used by the model layer to build minimal symbol tables for session handoff — only the
 parameters actually referenced by a step's format strings are included.
@@ -363,13 +375,14 @@ caret-style diagnostics or structured error responses.
 
 ## Serde Integration
 
-`FormatString` implements `Deserialize` by deserializing as a `String` then parsing:
+`FormatString` implements `Deserialize` with a visitor that accepts only a string, then
+parses it:
 
 ```rust
 impl<'de> Deserialize<'de> for FormatString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        FormatString::new(&s).map_err(serde::de::Error::custom)
+        // StringVisitor: expecting "a string"; visit_str calls FormatString::new.
+        deserializer.deserialize_any(StringVisitor)
     }
 }
 ```
@@ -377,12 +390,26 @@ impl<'de> Deserialize<'de> for FormatString {
 This catches format string syntax errors at template deserialization time, matching the
 Python behavior where Pydantic validates format strings on model construction.
 
+Only a string deserializes. A Format String is a string (Template Schemas §7.3), so a JSON
+or YAML number, boolean, or `null` fails with serde's `invalid type: ..., expected a
+string` error rather than being converted to its text. The Python implementation also
+refuses a non-string here, with `String required`. The impl calls `deserialize_any`
+rather than `deserialize_str` or `String::deserialize`, because a self-describing
+deserializer such as a YAML one answers a string request for a plain scalar like `123`
+with its text. Which YAML plain scalars are numbers depends on the YAML schema the caller
+parses with; `specs/model/parsing.md` § Pass 1 gives openjd-model's. A field whose
+schema is a number or a numeric format string, such as an action `timeout`, does not use
+this impl: openjd-model deserializes those fields through its own
+number-or-format-string deserializer (see `specs/model/parsing.md` § Pass 3).
+
 ## Utility
 
 ```rust
 /// Escape `{{` and `}}` in a string so the format string parser treats them as literals.
 /// Replaces `{{` with `{{ "{{" }}` and `}}` with `{{ "}" + "}" }}` — wrapping the
 /// literal brace characters in expression interpolations that produce them as string values.
+/// A lone `{` directly before `}}` becomes `{{ "{" }}`, so it cannot join the
+/// escape's opening `{{` into an unparseable `{{{`.
 pub fn escape_format_string(s: &str) -> String;
 ```
 

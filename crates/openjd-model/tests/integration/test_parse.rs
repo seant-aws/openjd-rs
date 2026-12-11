@@ -101,6 +101,42 @@ fn yaml_non_finite_floats_remain_available_for_model_validation() {
     assert_eq!(result["positive_inf"].as_str(), Some(".inf"));
     assert_eq!(result["negative_inf"].as_str(), Some("-.inf"));
 }
+
+/// YAML 1.2 Core schema resolves only the lowercase, capitalized and
+/// uppercase spellings of `true`, `false`, `null` and the non-finite floats.
+/// Any other casing is a plain string, which is also how the Python
+/// implementation reads them.
+#[test]
+fn yaml_core_schema_scalar_spellings() {
+    let result = document_string_to_object(
+        "t1: true\nt2: True\nt3: TRUE\nf1: false\nf2: False\nf3: FALSE\n\
+         n1: null\nn2: Null\nn3: NULL\nn4: ~\n\
+         s1: tRUE\ns2: FAlse\ns3: NUlL\ns4: .NAn\ns5: yes\n",
+        DocumentType::Yaml,
+        &CallerLimits::default(),
+    )
+    .unwrap();
+
+    for key in ["t1", "t2", "t3"] {
+        assert_eq!(result[key], serde_json::Value::Bool(true), "{key}");
+    }
+    for key in ["f1", "f2", "f3"] {
+        assert_eq!(result[key], serde_json::Value::Bool(false), "{key}");
+    }
+    for key in ["n1", "n2", "n3", "n4"] {
+        assert_eq!(result[key], serde_json::Value::Null, "{key}");
+    }
+    for (key, text) in [
+        ("s1", "tRUE"),
+        ("s2", "FAlse"),
+        ("s3", "NUlL"),
+        ("s4", ".NAn"),
+        ("s5", "yes"),
+    ] {
+        assert_eq!(result[key].as_str(), Some(text), "{key}");
+    }
+}
+
 // ══════════════════════════════════════════════════════════════
 // document_string_to_object — not a dict
 // ══════════════════════════════════════════════════════════════
@@ -143,6 +179,38 @@ fn bad_parse_yaml() {
         DocumentType::Yaml,
         &["not a valid Yaml document consisting of key-value pairs"],
     );
+}
+
+/// An explicit `!!bool` or `!!float` tag only accepts that type's YAML 1.2
+/// Core spellings, so a wrong-case value under one is a parse error rather
+/// than a string. The Python implementation accepts these.
+#[test]
+fn yaml_core_tag_with_wrong_case_value_is_a_parse_error() {
+    for (doc, expected) in [
+        ("a: !!bool True\n", Ok(serde_json::json!({"a": true}))),
+        (
+            "a: !!bool tRUE\n",
+            Err(
+                "Validation error: The document is not a valid YAML document consisting of \
+                 key-value pairs. error: line 1 column 11: invalid boolean (strict mode expects \
+                 true/false)\n --> <input>:1:11\n  |\n1 | a: !!bool tRUE\n  |           ^ \
+                 invalid boolean (strict mode expects true/false)",
+            ),
+        ),
+        (
+            "a: !!float .NAn\n",
+            Err(
+                "Validation error: The document is not a valid YAML document consisting of \
+                 key-value pairs. error: line 1 column 12: invalid floating point\n --> \
+                 <input>:1:12\n  |\n1 | a: !!float .NAn\n  |            ^ invalid floating \
+                 point",
+            ),
+        ),
+    ] {
+        let result = document_string_to_object(doc, DocumentType::Yaml, &CallerLimits::default())
+            .map_err(|e| e.to_string());
+        assert_eq!(result, expected.map_err(str::to_string), "{doc:?}");
+    }
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -193,6 +261,61 @@ fn job_decode_success() {
     }"#,
     );
     decode_job_template(v, None, &CallerLimits::default()).unwrap();
+}
+
+// ══════════════════════════════════════════════════════════════
+// decode_job_template — YAML Core schema scalar spellings
+// ══════════════════════════════════════════════════════════════
+
+/// A wrong-case boolean spelling is a string, so a BOOL-typed field rejects it.
+#[test]
+fn yaml_wrong_case_boolean_is_rejected_for_bool_field() {
+    let doc = "specificationVersion: jobtemplate-2023-09\n\
+               name: J\n\
+               steps:\n\
+               - name: S\n  \
+                 script:\n    \
+                   embeddedFiles:\n    \
+                   - name: f\n      \
+                     type: TEXT\n      \
+                     runnable: tRUE\n      \
+                     data: x\n    \
+                   actions:\n      \
+                     onRun:\n        \
+                       command: echo\n";
+    let v = document_string_to_object(doc, DocumentType::Yaml, &CallerLimits::default()).unwrap();
+    let err = decode_job_template(v, None, &CallerLimits::default()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: 'jobtemplate-2023-09' failed checks: \
+         steps[0] -> script -> embeddedFiles[0] -> runnable: invalid type: string \"tRUE\", \
+         expected a boolean"
+    );
+}
+
+/// A wrong-case boolean spelling is a string, so a STRING parameter accepts it.
+#[test]
+fn yaml_wrong_case_boolean_is_accepted_as_string_default() {
+    let doc = "specificationVersion: jobtemplate-2023-09\n\
+               name: J\n\
+               parameterDefinitions:\n\
+               - name: P\n  \
+                 type: STRING\n  \
+                 default: FAlse\n\
+               steps:\n\
+               - name: S\n  \
+                 script:\n    \
+                   actions:\n      \
+                     onRun:\n        \
+                       command: echo\n";
+    let v = document_string_to_object(doc, DocumentType::Yaml, &CallerLimits::default()).unwrap();
+    let template = decode_job_template(v, None, &CallerLimits::default()).unwrap();
+    match &template.parameter_definitions.as_deref().unwrap()[0] {
+        openjd_model::template::JobParameterDefinition::STRING(p) => {
+            assert_eq!(p.default.as_deref(), Some("FAlse"));
+        }
+        other => panic!("expected a STRING parameter, got {other:?}"),
+    }
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -391,5 +514,158 @@ fn empty_extensions_job_template() {
     assert!(
         decode_environment_template(v2, None, &CallerLimits::default()).is_err(),
         "Env template with empty extensions should be rejected"
+    );
+}
+
+// ══════════════════════════════════════════════════════════════
+// Decode errors name where they are
+// ══════════════════════════════════════════════════════════════
+
+/// A key or value the template types do not accept is reported at its
+/// place in the document, an unknown key at the key itself, written as
+/// model validation errors write paths. An error at the top level of the
+/// document has no location.
+#[test]
+fn decode_errors_name_their_location() {
+    const RUN: &str = "  script:\n    actions:\n      onRun:\n        command: echo\n";
+    let job = |top: &str, step: &str, action: &str| {
+        format!(
+            "specificationVersion: jobtemplate-2023-09\nname: J\n{top}steps:\n- name: A\n{RUN}\
+             - name: B\n{step}{RUN}{action}"
+        )
+    };
+    let fields = "expected one of `command`, `args`, `cancelation`, `timeout`";
+    let rows = [
+        (
+            "an unknown key in a later Step's action",
+            job("", "", "        bogus: 1\n"),
+            format!("steps[1] -> script -> actions -> onRun -> bogus: unknown field `bogus`, {fields}"),
+        ),
+        (
+            "a value of the wrong type",
+            job("", "", "        args: x\n"),
+            "steps[1] -> script -> actions -> onRun -> args: invalid type: string \"x\", \
+             expected a sequence"
+                .to_string(),
+        ),
+        (
+            "an unknown key in a Step",
+            job("", "  bogus: 1\n", ""),
+            "steps[1] -> bogus: unknown field `bogus`, expected one of `name`, `description`, `let`, \
+             `dependencies`, `stepEnvironments`, `hostRequirements`, `parameterSpace`, `script`, \
+             `bash`, `python`, `cmd`, `powershell`, `node`"
+                .to_string(),
+        ),
+        (
+            "a missing key",
+            job("", "", "").replace("        command: echo\n", "        {}\n"),
+            "steps[0] -> script -> actions -> onRun: missing field `command`".to_string(),
+        ),
+        (
+            "a missing key at the top level, which has no location",
+            "specificationVersion: jobtemplate-2023-09\nname: J\n".to_string(),
+            "missing field `steps`".to_string(),
+        ),
+        (
+            "an unknown key at the top level",
+            job("bogus: 1\n", "", ""),
+            "bogus: unknown field `bogus`, expected one of `specificationVersion`, `$schema`, \
+             `extensions`, `name`, `description`, `parameterDefinitions`, `jobEnvironments`, \
+             `steps`"
+                .to_string(),
+        ),
+    ];
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(case, doc, message)| {
+            let err = decode_job_template(yaml_val(doc), None, &CallerLimits::default())
+                .expect_err(case)
+                .to_string();
+            let want = format!("Validation error: 'jobtemplate-2023-09' failed checks: {message}");
+            (err != want).then(|| format!("{case}:\n  got:  {err}\n  want: {want}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    let env = yaml_val(
+        "specificationVersion: environment-2023-09\nenvironment:\n  name: E\n  \
+         script:\n    actions:\n      onEnter:\n        command: x\n        bogus: 1\n",
+    );
+    let err = decode_environment_template(env, None, &CallerLimits::default()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "Validation error: 'environment-2023-09' failed checks: environment -> script -> \
+             actions -> onEnter -> bogus: unknown field `bogus`, {fields}"
+        )
+    );
+}
+
+// ── Document nesting depth ──
+
+/// A document whose top-level object holds `levels - 1` nested lists, so
+/// that it nests `levels` containers deep.
+fn nested_document(levels: usize, doc_type: DocumentType) -> String {
+    let lists = levels - 1;
+    match doc_type {
+        DocumentType::Json => format!("{{\"a\": {}{}}}", "[".repeat(lists), "]".repeat(lists)),
+        DocumentType::Yaml => format!("a: {}{}", "[".repeat(lists), "]".repeat(lists)),
+    }
+}
+
+fn parse_nested(levels: usize, doc_type: DocumentType) -> Result<(), String> {
+    document_string_to_object(
+        &nested_document(levels, doc_type),
+        doc_type,
+        &CallerLimits::default(),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// JSON parses a document up to 127 containers deep, counting the
+/// top-level object: serde_json's own recursion limit.
+#[test]
+fn json_document_nesting_limit_is_127() {
+    assert_eq!(parse_nested(127, DocumentType::Json), Ok(()));
+    assert_eq!(
+        parse_nested(128, DocumentType::Json),
+        Err(
+            "Validation error: The document is not a valid JSON document consisting of \
+             key-value pairs. recursion limit exceeded at line 1 column 133"
+                .to_string()
+        )
+    );
+}
+
+/// YAML parses a document up to `MAX_DOCUMENT_DEPTH` (128) containers deep,
+/// counting the top-level object. A debug build needs more than the test
+/// thread's 2 MiB of stack for that, so this runs on an 8 MiB thread.
+#[test]
+fn yaml_document_nesting_limit_is_max_document_depth() {
+    assert_eq!(openjd_model::template::parse::MAX_DOCUMENT_DEPTH, 128);
+    let (at_limit, past_limit) = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            (
+                parse_nested(128, DocumentType::Yaml),
+                parse_nested(129, DocumentType::Yaml),
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(at_limit, Ok(()));
+    // The message ends with serde-saphyr's excerpt of the line around the
+    // error, with a caret under it.
+    let excerpt = format!("\u{2026}{}{}\u{2026}", "[".repeat(65), "]".repeat(64));
+    assert_eq!(
+        past_limit,
+        Err(format!(
+            "Validation error: The document is not a valid YAML document consisting of \
+             key-value pairs. error: line 1 column 131: budget breached: Depth {{ depth: 129 }}\n \
+             --> <input>:1:66\n  |\n1 | {excerpt}\n  |{}^ budget breached: Depth {{ depth: 129 }}",
+            " ".repeat(66)
+        ))
     );
 }

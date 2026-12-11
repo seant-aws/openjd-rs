@@ -168,8 +168,10 @@ pub struct FileEntry {
     pub hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// Modification time in microseconds since 1970-01-01T00:00:00 UTC,
+    /// negative for earlier times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mtime: Option<u64>,
+    pub mtime: Option<i64>,
     #[serde(
         rename = "chunkhashes",
         default,
@@ -206,7 +208,7 @@ impl FileEntry {
         missing_docs,
         reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
     )]
-    pub fn file(path: impl Into<String>, size: u64, mtime: u64) -> Self {
+    pub fn file(path: impl Into<String>, size: u64, mtime: i64) -> Self {
         Self {
             size: Some(size),
             mtime: Some(mtime),
@@ -504,17 +506,17 @@ impl<P, K> Manifest<P, K> {
         }
     }
 
-    #[allow(
-        missing_docs,
-        reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
-    )]
+    /// Recalculate `total_size` as the sum of the sizes of the non-deleted,
+    /// non-symlink files, saturating at `u64::MAX` rather than overflowing.
     pub fn recompute_total_size(&mut self) {
+        // Saturating: sizes come from decoded (untrusted) manifests, and a
+        // plain `sum` panics (debug) or wraps (release) on overflow.
         self.total_size = self
             .files
             .iter()
             .filter(|f| !f.deleted && f.symlink_target.is_none())
             .filter_map(|f| f.size)
-            .sum();
+            .fold(0u64, u64::saturating_add);
     }
 
     /// Returns the longest directory prefix that is an ancestor (or equal to)
@@ -634,52 +636,7 @@ impl<P: ValidatePaths, K: ValidateKind> Manifest<P, K> {
         }
 
         for f in &self.files {
-            P::validate_path(&f.path)?;
-            K::validate_deleted(f.deleted)?;
-            if f.deleted {
-                if f.size.is_some()
-                    || f.mtime.is_some()
-                    || f.hash.is_some()
-                    || f.chunk_hashes.is_some()
-                    || f.symlink_target.is_some()
-                {
-                    return Err(crate::SnapshotError::Validation(format!(
-                        "deleted entry must have no data fields: {}",
-                        f.path
-                    )));
-                }
-            } else if let Some(ref target) = f.symlink_target {
-                P::validate_path(target).map_err(|_| {
-                    crate::SnapshotError::Validation(format!(
-                        "symlink_target path style mismatch for {}: {}",
-                        f.path, target
-                    ))
-                })?;
-                if f.hash.is_some() || f.chunk_hashes.is_some() {
-                    return Err(crate::SnapshotError::Validation(format!(
-                        "symlink must not have hash or chunk_hashes: {}",
-                        f.path
-                    )));
-                }
-            } else {
-                // Regular file: at most one of hash, chunk_hashes, symlink_target
-                let count = [f.hash.is_some(), f.chunk_hashes.is_some()]
-                    .iter()
-                    .filter(|&&v| v)
-                    .count();
-                if count > 1 {
-                    return Err(crate::SnapshotError::Validation(format!(
-                        "regular file must have at most one of hash/chunk_hashes: {}",
-                        f.path
-                    )));
-                }
-                if f.size.is_none() || f.mtime.is_none() {
-                    return Err(crate::SnapshotError::Validation(format!(
-                        "regular file must have size and mtime: {}",
-                        f.path
-                    )));
-                }
-            }
+            Self::validate_file(f)?;
         }
         for d in &self.dirs {
             P::validate_path(&d.path)?;
@@ -745,6 +702,58 @@ impl<P: ValidatePaths, K: ValidateKind> Manifest<P, K> {
             }
         }
 
+        Ok(())
+    }
+
+    /// The checks [`validate`](Self::validate) makes on each file entry on its
+    /// own, before the checks that need the whole manifest.
+    pub(crate) fn validate_file(f: &FileEntry) -> crate::Result<()> {
+        P::validate_path(&f.path)?;
+        K::validate_deleted(f.deleted)?;
+        if f.deleted {
+            if f.size.is_some()
+                || f.mtime.is_some()
+                || f.hash.is_some()
+                || f.chunk_hashes.is_some()
+                || f.symlink_target.is_some()
+            {
+                return Err(crate::SnapshotError::Validation(format!(
+                    "deleted entry must have no data fields: {}",
+                    f.path
+                )));
+            }
+        } else if let Some(ref target) = f.symlink_target {
+            P::validate_path(target).map_err(|_| {
+                crate::SnapshotError::Validation(format!(
+                    "symlink_target path style mismatch for {}: {}",
+                    f.path, target
+                ))
+            })?;
+            if f.hash.is_some() || f.chunk_hashes.is_some() {
+                return Err(crate::SnapshotError::Validation(format!(
+                    "symlink must not have hash or chunk_hashes: {}",
+                    f.path
+                )));
+            }
+        } else {
+            // Regular file: at most one of hash, chunk_hashes, symlink_target
+            let count = [f.hash.is_some(), f.chunk_hashes.is_some()]
+                .iter()
+                .filter(|&&v| v)
+                .count();
+            if count > 1 {
+                return Err(crate::SnapshotError::Validation(format!(
+                    "regular file must have at most one of hash/chunk_hashes: {}",
+                    f.path
+                )));
+            }
+            if f.size.is_none() || f.mtime.is_none() {
+                return Err(crate::SnapshotError::Validation(format!(
+                    "regular file must have size and mtime: {}",
+                    f.path
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -978,6 +987,18 @@ mod tests {
         assert!(m.files[0].hash.is_none());
         // Symlink hash fields untouched (they were already None)
         assert!(m.files[1].symlink_target.is_some());
+    }
+
+    /// Found by the `snapshots_ops_gen` fuzz target: file sizes summing past
+    /// `u64::MAX` overflowed.
+    #[test]
+    fn recompute_total_size_saturates() {
+        let m: AbsSnapshot = Manifest::new(HashAlgorithm::Xxh128, DEFAULT_FILE_CHUNK_SIZE)
+            .with_files(vec![
+                FileEntry::file("/tmp/a.txt", u64::MAX / 2 + 1, 1),
+                FileEntry::file("/tmp/b.txt", u64::MAX / 2 + 1, 2),
+            ]);
+        assert_eq!(m.total_size, u64::MAX);
     }
 
     #[test]

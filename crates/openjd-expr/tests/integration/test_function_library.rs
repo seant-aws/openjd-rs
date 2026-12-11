@@ -99,7 +99,10 @@ fn library_function_with_unresolved() {
     let parsed = ParsedExpression::new("custom_add(X, 7)").unwrap();
     let result = parsed.with_library(&lib).evaluate(&[&st]).unwrap();
     assert!(result.is_unresolved());
-    assert_eq!(result.expr_type(), ExprType::unresolved(ExprType::INT));
+    assert_eq!(
+        result.expr_type(),
+        ExprType::unresolved(ExprType::INT).unwrap()
+    );
 }
 
 // ── 3-phase dispatch via call() ──
@@ -348,7 +351,10 @@ fn unresolved_exact_match_returns_unresolved() {
         )
         .unwrap();
     assert!(r.is_unresolved());
-    assert_eq!(r.expr_type(), ExprType::unresolved(ExprType::STRING));
+    assert_eq!(
+        r.expr_type(),
+        ExprType::unresolved(ExprType::STRING).unwrap()
+    );
 }
 
 #[test]
@@ -369,7 +375,10 @@ fn unresolved_coerced_match_returns_unresolved() {
         )
         .unwrap();
     assert!(r.is_unresolved());
-    assert_eq!(r.expr_type(), ExprType::unresolved(ExprType::FLOAT));
+    assert_eq!(
+        r.expr_type(),
+        ExprType::unresolved(ExprType::FLOAT).unwrap()
+    );
 }
 
 #[test]
@@ -384,12 +393,17 @@ fn unresolved_generic_returns_substituted_type() {
     let r = lib
         .call(
             "first",
-            &[ExprValue::unresolved(ExprType::list(ExprType::STRING))],
+            &[ExprValue::unresolved(
+                ExprType::list(ExprType::STRING).unwrap(),
+            )],
             &mut ctx,
         )
         .unwrap();
     assert!(r.is_unresolved());
-    assert_eq!(r.expr_type(), ExprType::unresolved(ExprType::STRING));
+    assert_eq!(
+        r.expr_type(),
+        ExprType::unresolved(ExprType::STRING).unwrap()
+    );
 }
 
 // ── derive_return_type ──
@@ -398,14 +412,18 @@ fn unresolved_generic_returns_substituted_type() {
 fn derive_return_type_no_match_returns_none() {
     let mut lib = FunctionLibrary::new();
     lib.register_sig("f", "(int) -> int", identity).unwrap();
-    assert_eq!(lib.derive_return_type("f", &[ExprType::STRING]), None);
+    assert_eq!(
+        lib.derive_return_type("f", &[ExprType::STRING]).unwrap(),
+        None
+    );
 }
 
 #[test]
 fn derive_return_type_unknown_function_returns_none() {
     let lib = FunctionLibrary::new();
     assert_eq!(
-        lib.derive_return_type("nonexistent", &[ExprType::INT]),
+        lib.derive_return_type("nonexistent", &[ExprType::INT])
+            .unwrap(),
         None
     );
 }
@@ -416,7 +434,7 @@ fn derive_return_type_with_coercion() {
     lib.register_sig("f", "(float) -> float", identity).unwrap();
     // int → coerce to float
     assert_eq!(
-        lib.derive_return_type("f", &[ExprType::INT]),
+        lib.derive_return_type("f", &[ExprType::INT]).unwrap(),
         Some(ExprType::FLOAT)
     );
 }
@@ -427,7 +445,8 @@ fn derive_return_type_generic_substitution() {
     lib.register_sig("first", "(list[T1]) -> T1", identity)
         .unwrap();
     assert_eq!(
-        lib.derive_return_type("first", &[ExprType::list(ExprType::PATH)]),
+        lib.derive_return_type("first", &[ExprType::list(ExprType::PATH).unwrap()])
+            .unwrap(),
         Some(ExprType::PATH)
     );
 }
@@ -437,11 +456,11 @@ fn derive_return_type_union_expansion() {
     let mut lib = FunctionLibrary::new();
     lib.register_sig("f", "(int) -> string", identity).unwrap();
     lib.register_sig("f", "(float) -> path", identity).unwrap();
-    let union_arg = ExprType::union(vec![ExprType::INT, ExprType::FLOAT]);
-    let result = lib.derive_return_type("f", &[union_arg]).unwrap();
+    let union_arg = ExprType::union(vec![ExprType::INT, ExprType::FLOAT]).unwrap();
+    let result = lib.derive_return_type("f", &[union_arg]).unwrap().unwrap();
     assert_eq!(
         result,
-        ExprType::union(vec![ExprType::PATH, ExprType::STRING])
+        ExprType::union(vec![ExprType::PATH, ExprType::STRING]).unwrap()
     );
 }
 
@@ -790,4 +809,47 @@ fn register_sig_empty_signature_returns_error() {
     let mut lib = FunctionLibrary::new();
     let result = lib.register_sig("bad", "", |_, _| Ok(ExprValue::Null));
     assert!(result.is_err());
+}
+
+/// A library and its clone do not share registrations: registering on one,
+/// or merging into it, leaves the other as it was.
+#[test]
+fn cloned_library_registrations_are_independent() {
+    fn one(_: &mut dyn EvalContext, _: &[ExprValue]) -> Result<ExprValue, ExpressionError> {
+        Ok(ExprValue::Int(1))
+    }
+    let mut base = FunctionLibrary::new();
+    base.register_sig("f", "(int) -> int", one).unwrap();
+    let mut copy = base.clone();
+    copy.register_sig("f", "(string) -> int", one).unwrap();
+    copy.register_sig("g", "() -> int", one).unwrap();
+    assert_eq!(base.get_signatures("f").len(), 1);
+    assert!(base.get_signatures("g").is_empty());
+    assert_eq!(copy.get_signatures("f").len(), 2);
+
+    let mut extra = FunctionLibrary::new();
+    extra.register_sig("f", "(float) -> int", one).unwrap();
+    let merged = base.clone().merge(extra);
+    assert_eq!(merged.get_signatures("f").len(), 2);
+    assert_eq!(base.get_signatures("f").len(), 1);
+}
+
+/// Each host-context library is derived from the shared built-in library
+/// without changing it: the template-scope library keeps the concrete
+/// `path` implementation and has no `apply_path_mapping`.
+#[test]
+fn host_context_libraries_do_not_change_the_template_library() {
+    let unresolved = ExprProfile::current().with_host_context(HostContext::Unresolved);
+    let _ = FunctionLibrary::for_profile(&unresolved);
+    let rules =
+        ExprProfile::current().with_host_context(HostContext::with_rules(Vec::new()).unwrap());
+    let _ = FunctionLibrary::for_profile(&rules);
+    let template = FunctionLibrary::for_profile(&ExprProfile::current());
+    assert!(template.get_signatures("apply_path_mapping").is_empty());
+    let parsed = ParsedExpression::new("path('/a/b').name").unwrap();
+    let value = parsed
+        .with_library(&template)
+        .evaluate(&[&SymbolTable::new()])
+        .unwrap();
+    assert_eq!(value, ExprValue::String("b".into()));
 }

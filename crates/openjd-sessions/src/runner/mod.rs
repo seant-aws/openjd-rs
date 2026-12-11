@@ -120,7 +120,10 @@ pub(crate) struct ScriptRunnerBase {
     pub helper: Option<crate::cross_user_helper::CrossUserHelper>,
     #[cfg(windows)]
     pub helper: Option<crate::cross_user_helper::CrossUserHelperWin>,
-    pub cancel_writer: Option<std::fs::File>,
+    /// The action's [`crate::cross_user_helper::HelperRunGate`], set with
+    /// `helper`, so a cancel that arrives before the helper's Run command is
+    /// written right after it.
+    pub helper_run_gate: Option<Arc<crate::cross_user_helper::HelperRunGate>>,
 }
 
 impl ScriptRunnerBase {
@@ -145,7 +148,7 @@ impl ScriptRunnerBase {
             echo_openjd_directives: true,
             limits: crate::limits::SessionLimits::default(),
             helper: None,
-            cancel_writer: None,
+            helper_run_gate: None,
         }
     }
 
@@ -197,7 +200,8 @@ impl ScriptRunnerBase {
                 &mut filter,
                 &self.session_id,
                 message_tx,
-                self.cancel_writer.as_ref(),
+                self.helper_run_gate.as_deref(),
+                &self.cancel_token,
             )
             .await?;
             self.state = state_from_action(result.state);
@@ -216,6 +220,17 @@ impl ScriptRunnerBase {
         self.state = state_from_action(result.state);
         Ok(result)
     }
+}
+
+/// The target type `t?` (`t | nulltype`) of an optional field, for a
+/// scalar `t`.
+///
+/// `t?` is 2 deep, far below
+/// [`MAX_TYPE_DEPTH`](openjd_expr::MAX_TYPE_DEPTH), so the union cannot
+/// fail and the panic is unreachable.
+fn nullable(t: openjd_expr::ExprType) -> openjd_expr::ExprType {
+    openjd_expr::ExprType::union(vec![t, openjd_expr::ExprType::NULLTYPE])
+        .expect("a scalar's `t | nulltype` is 2 deep, far below MAX_TYPE_DEPTH")
 }
 
 fn state_from_action(action_state: ActionState) -> ScriptRunnerState {
@@ -287,10 +302,7 @@ pub(crate) fn resolve_effective_cancelation(
             // Single whole-field expressions resolve with target type
             // `string?` (Template Schemas §5.3, FEATURE_BUNDLE_1 deferred
             // mode): a null result drops the whole cancelation object.
-            let target = openjd_expr::ExprType::union(vec![
-                openjd_expr::ExprType::STRING,
-                openjd_expr::ExprType::NULLTYPE,
-            ]);
+            let target = nullable(openjd_expr::ExprType::STRING);
             let value = mode
                 .resolve_with(
                     symtab,
@@ -391,10 +403,7 @@ pub(crate) fn resolve_action_timeout(
 ) -> Result<Option<Duration>, SessionError> {
     match &action.timeout {
         Some(fmt) => {
-            let target = openjd_expr::ExprType::union(vec![
-                openjd_expr::ExprType::INT,
-                openjd_expr::ExprType::NULLTYPE,
-            ]);
+            let target = nullable(openjd_expr::ExprType::INT);
             let value = fmt
                 .resolve_with(
                     symtab,
@@ -473,10 +482,7 @@ pub(crate) fn resolve_notify_period_seconds(
     // Single whole-field expressions resolve with target type `int?`
     // (Template Schemas §5.3.2); multi-segment strings concatenate and
     // are parsed below.
-    let target = openjd_expr::ExprType::union(vec![
-        openjd_expr::ExprType::INT,
-        openjd_expr::ExprType::NULLTYPE,
-    ]);
+    let target = nullable(openjd_expr::ExprType::INT);
     let value = fs
         .resolve_with(
             symtab,
@@ -691,6 +697,40 @@ mod tests {
             .unwrap(),
             Some(Duration::from_secs(30))
         );
+    }
+
+    #[test]
+    fn timeout_and_notify_period_ignore_white_space_around_the_number() {
+        // A whole-field string coerces to the `int?` target ignoring the
+        // white space around the number (Template Schemas §7.5), and a
+        // multi-segment string is trimmed before it is parsed.
+        let symtab = SymbolTable::default();
+        for field in [
+            "{{ ' 90 ' }}",
+            "{{ '\\t90\\n' }}",
+            " {{ 90 }} ",
+            "{{ '\u{a0}90' }}",
+            "\u{a0}{{ 90 }}\u{3000}",
+        ] {
+            assert_eq!(
+                resolve_action_timeout(
+                    &action_with_timeout(field),
+                    &symtab,
+                    None,
+                    &Default::default(),
+                    None
+                )
+                .unwrap(),
+                Some(Duration::from_secs(90)),
+                "{field}"
+            );
+            assert_eq!(
+                resolve_notify_period_seconds(Some(&fs(field)), &symtab, None, &Default::default())
+                    .unwrap(),
+                Some(90),
+                "{field}"
+            );
+        }
     }
 
     #[test]

@@ -94,6 +94,119 @@ fn coerce_str_to_float_nan() {
     );
 }
 
+/// The characters with the Unicode `White_Space` property, the white space
+/// Template Schemas §7.5 allows around a number in a numeric string.
+const WHITE_SPACE: &[char] = &[
+    '\u{9}', '\u{a}', '\u{b}', '\u{c}', '\u{d}', '\u{20}', '\u{85}', '\u{a0}', '\u{1680}',
+    '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}',
+    '\u{2008}', '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+];
+
+#[test]
+fn coerce_str_to_int_ignores_surrounding_white_space() {
+    for &ws in WHITE_SPACE {
+        for s in [
+            format!("{ws}42"),
+            format!("42{ws}"),
+            format!("{ws}{ws}-42{ws} "),
+        ] {
+            let v = ExprValue::from_str_coerce(&s, &ExprType::INT, PathFormat::Posix)
+                .unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            let expected = if s.contains('-') { -42 } else { 42 };
+            assert!(
+                matches!(v, ExprValue::Int(n) if n == expected),
+                "{s:?}: {v:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn coerce_str_to_float_ignores_surrounding_white_space() {
+    for &ws in WHITE_SPACE {
+        let s = format!("{ws}2.50{ws}");
+        let v = ExprValue::from_str_coerce(&s, &ExprType::FLOAT, PathFormat::Posix)
+            .unwrap_or_else(|e| panic!("{s:?}: {e}"));
+        // The value keeps the spelling it was written with (Expression
+        // Language §1.3.4), without the white space around it.
+        assert_eq!(v.to_display_string(), "2.50", "{s:?}");
+    }
+}
+
+#[test]
+fn coerce_str_to_number_rejects_other_white_space_and_interior_space() {
+    // Only `White_Space` characters are white space (Template Schemas §7.5):
+    // not U+001C (Python's `str.isspace` counts it), U+200B or U+FEFF. And
+    // white space inside the number, or nothing but white space, is still
+    // not a number.
+    for (s, int_reason, float_reason) in [
+        (
+            "\u{1c}7",
+            "invalid digit found in string",
+            "invalid float literal",
+        ),
+        (
+            "\u{200b}7",
+            "invalid digit found in string",
+            "invalid float literal",
+        ),
+        (
+            "7\u{feff}",
+            "invalid digit found in string",
+            "invalid float literal",
+        ),
+        (
+            "1 000",
+            "invalid digit found in string",
+            "invalid float literal",
+        ),
+        (
+            " \t ",
+            "cannot parse integer from empty string",
+            "cannot parse float from empty string",
+        ),
+    ] {
+        let e = ExprValue::from_str_coerce(s, &ExprType::INT, PathFormat::Posix).unwrap_err();
+        assert_eq!(e, format!("Cannot convert '{s}' to int: {int_reason}"));
+        let e = ExprValue::from_str_coerce(s, &ExprType::FLOAT, PathFormat::Posix).unwrap_err();
+        assert_eq!(e, format!("Cannot convert '{s}' to float: {float_reason}"));
+    }
+    // A non-finite value is rejected with its white space too.
+    let e = ExprValue::from_str_coerce(" inf ", &ExprType::FLOAT, PathFormat::Posix).unwrap_err();
+    assert_eq!(e, "Cannot convert ' inf ' to float");
+}
+
+#[test]
+fn coerce_padded_string_to_number_targets() {
+    // The value-to-value path that template fields use: a whole-field
+    // `{{ Param.Text }}` with the STRING value " 7 " meets an `int` target,
+    // a range list element's `int? | list[int]`, and a FLOAT element's
+    // `float? | int | list[float]`.
+    let padded = || ExprValue::String(" 7 ".to_string());
+    let v = padded().coerce(&ExprType::INT, PathFormat::Posix).unwrap();
+    assert!(matches!(v, ExprValue::Int(7)), "{v:?}");
+    let int_item = ExprType::parse("int? | list[int]").unwrap();
+    let v = padded().coerce(&int_item, PathFormat::Posix).unwrap();
+    assert!(matches!(v, ExprValue::Int(7)), "{v:?}");
+    let float_item = ExprType::parse("float? | int | list[float]").unwrap();
+    let v = ExprValue::String("\t2.5\n".to_string())
+        .coerce(&float_item, PathFormat::Posix)
+        .unwrap();
+    assert!(matches!(v, ExprValue::Float(_)), "{v:?}");
+    assert_eq!(v.to_display_string(), "2.5");
+    // A list of padded strings coerces member by member.
+    let list = ExprValue::make_list(
+        vec![
+            ExprValue::String(" 1".to_string()),
+            ExprValue::String("2 ".to_string()),
+        ],
+        ExprType::STRING,
+    )
+    .unwrap();
+    let v = list.coerce(&int_item, PathFormat::Posix).unwrap();
+    assert_eq!(v.to_display_string(), "[1, 2]");
+}
+
 // ══════════════════════════════════════════════════════════════
 // coerce (value-to-value)
 // ══════════════════════════════════════════════════════════════
@@ -143,7 +256,7 @@ fn coerce_list_elements() {
     )
     .unwrap();
     let v = list
-        .coerce(&ExprType::list(ExprType::INT), PathFormat::Posix)
+        .coerce(&ExprType::list(ExprType::INT).unwrap(), PathFormat::Posix)
         .unwrap();
     assert_eq!(v.expr_type().to_string(), "list[int]");
 }
@@ -163,10 +276,10 @@ fn coerce_unresolved_applies_type_level_rules() {
         (ExprType::INT, ExprType::FLOAT),
         (ExprType::PATH, ExprType::STRING),
         (
-            ExprType::list(ExprType::INT),
-            ExprType::list(ExprType::FLOAT),
+            ExprType::list(ExprType::INT).unwrap(),
+            ExprType::list(ExprType::FLOAT).unwrap(),
         ),
-        (ExprType::RANGE_EXPR, ExprType::list(ExprType::INT)),
+        (ExprType::RANGE_EXPR, ExprType::list(ExprType::INT).unwrap()),
     ];
     for (source, target) in cases {
         let value = ExprValue::unresolved(source)
@@ -186,18 +299,18 @@ fn coerce_unresolved_defers_payload_checks() {
 
 #[test]
 fn coerce_unresolved_narrows_union_constraint() {
-    let value = ExprValue::unresolved(ExprType::union(vec![ExprType::INT, ExprType::STRING]))
-        .coerce(&ExprType::INT, PathFormat::Posix)
-        .unwrap();
+    let value =
+        ExprValue::unresolved(ExprType::union(vec![ExprType::INT, ExprType::STRING]).unwrap())
+            .coerce(&ExprType::INT, PathFormat::Posix)
+            .unwrap();
     assert_eq!(value, ExprValue::unresolved(ExprType::INT));
 }
 
 #[test]
 fn coerce_unresolved_keeps_successful_union_members() {
-    let value = ExprValue::unresolved(ExprType::union(vec![
-        ExprType::INT,
-        ExprType::list(ExprType::INT),
-    ]))
+    let value = ExprValue::unresolved(
+        ExprType::union(vec![ExprType::INT, ExprType::list(ExprType::INT).unwrap()]).unwrap(),
+    )
     .coerce(&ExprType::INT, PathFormat::Posix)
     .unwrap();
     assert_eq!(value, ExprValue::unresolved(ExprType::INT));
@@ -229,12 +342,15 @@ fn coerce_unresolved_nullable_and_nested_union_sources() {
 
 #[test]
 fn coerce_unresolved_empty_list_to_typed_list() {
-    let value = ExprValue::unresolved(ExprType::list(ExprType::NULLTYPE))
-        .coerce(&ExprType::list(ExprType::STRING), PathFormat::Posix)
+    let value = ExprValue::unresolved(ExprType::list(ExprType::NULLTYPE).unwrap())
+        .coerce(
+            &ExprType::list(ExprType::STRING).unwrap(),
+            PathFormat::Posix,
+        )
         .unwrap();
     assert_eq!(
         value,
-        ExprValue::unresolved(ExprType::list(ExprType::STRING))
+        ExprValue::unresolved(ExprType::list(ExprType::STRING).unwrap())
     );
 }
 
@@ -272,15 +388,16 @@ fn coerce_unresolved_list_pair_accepted_unconditionally() {
 
 #[test]
 fn coerce_unresolved_unions_successful_result_types() {
-    let value = ExprValue::unresolved(ExprType::union(vec![ExprType::BOOL, ExprType::INT]))
-        .coerce(
-            &ExprType::union(vec![ExprType::FLOAT, ExprType::STRING]),
-            PathFormat::Posix,
-        )
-        .unwrap();
+    let value =
+        ExprValue::unresolved(ExprType::union(vec![ExprType::BOOL, ExprType::INT]).unwrap())
+            .coerce(
+                &ExprType::union(vec![ExprType::FLOAT, ExprType::STRING]).unwrap(),
+                PathFormat::Posix,
+            )
+            .unwrap();
     assert_eq!(
         value,
-        ExprValue::unresolved(ExprType::union(vec![ExprType::FLOAT, ExprType::STRING]))
+        ExprValue::unresolved(ExprType::union(vec![ExprType::FLOAT, ExprType::STRING]).unwrap())
     );
 }
 
@@ -288,7 +405,7 @@ fn coerce_unresolved_unions_successful_result_types() {
 fn coerce_unresolved_does_not_broaden_for_union_target() {
     let value = ExprValue::unresolved(ExprType::INT)
         .coerce(
-            &ExprType::union(vec![ExprType::INT, ExprType::STRING]),
+            &ExprType::union(vec![ExprType::INT, ExprType::STRING]).unwrap(),
             PathFormat::Posix,
         )
         .unwrap();
@@ -297,7 +414,7 @@ fn coerce_unresolved_does_not_broaden_for_union_target() {
 
 #[test]
 fn coerce_incompatible_unresolved_errors() {
-    let error = ExprValue::unresolved(ExprType::list(ExprType::INT))
+    let error = ExprValue::unresolved(ExprType::list(ExprType::INT).unwrap())
         .coerce(&ExprType::INT, PathFormat::Posix)
         .unwrap_err();
     assert_eq!(error, "Cannot coerce list[int] to int");
@@ -305,7 +422,8 @@ fn coerce_incompatible_unresolved_errors() {
 
 #[test]
 fn coerce_unresolved_errors_when_no_union_member_succeeds() {
-    let source = ExprType::union(vec![ExprType::PATH, ExprType::list(ExprType::INT)]);
+    let source =
+        ExprType::union(vec![ExprType::PATH, ExprType::list(ExprType::INT).unwrap()]).unwrap();
     let error = ExprValue::unresolved(source.clone())
         .coerce(&ExprType::INT, PathFormat::Posix)
         .unwrap_err();
@@ -474,7 +592,8 @@ fn repr_list_nested() {
     let inner1 =
         ExprValue::make_list(vec![ExprValue::Int(1), ExprValue::Int(2)], ExprType::INT).unwrap();
     let inner2 = ExprValue::make_list(vec![ExprValue::Int(3)], ExprType::INT).unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT)).unwrap();
+    let v =
+        ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT).unwrap()).unwrap();
     assert_eq!(
         v.repr_python(),
         "ExprValue([[1, 2], [3]], type='list[list[int]]')"
@@ -541,6 +660,49 @@ fn transport_float_roundtrip() {
     assert_eq!(json["value"], "3.140");
     let v2 = ExprValue::from_json_transport(&json, PathFormat::Posix).unwrap();
     assert_eq!(v2.to_display_string(), "3.140");
+}
+
+#[test]
+fn transport_numbers_are_exact() {
+    // The JSON transport writes numbers without white space, and reading
+    // one back does not apply the numeric-string rule (Template Schemas
+    // §7.5) that `from_str_coerce` does: a padded int or float is an error,
+    // in a scalar, in a list, and in a serialized symbol table.
+    for (json, expected) in [
+        (
+            serde_json::json!({"type": "int", "value": " 42 "}),
+            "Cannot convert ' 42 ' to int: invalid digit found in string",
+        ),
+        (
+            serde_json::json!({"type": "int", "value": "42\n"}),
+            "Cannot convert '42\n' to int: invalid digit found in string",
+        ),
+        (
+            serde_json::json!({"type": "float", "value": "\t3.5"}),
+            "Cannot convert '\t3.5' to float: invalid float literal",
+        ),
+        (
+            serde_json::json!({"type": "float", "value": "3.5 "}),
+            "Cannot convert '3.5 ' to float: invalid float literal",
+        ),
+        (
+            serde_json::json!({"type": "list[int]", "value": ["1", " 2"]}),
+            "Cannot convert ' 2' to int: invalid digit found in string",
+        ),
+    ] {
+        let err = ExprValue::from_json_transport(&json, PathFormat::Posix).unwrap_err();
+        assert_eq!(err.to_string(), expected, "{json}");
+    }
+    for value in [" 9 ", "9 "] {
+        let err = serde_json::from_value::<openjd_expr::SymbolTable>(serde_json::json!([
+            {"name": "Param.N", "type": "int", "value": value}
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Cannot convert '{value}' to int: invalid digit found in string")
+        );
+    }
 }
 
 #[test]
@@ -617,7 +779,8 @@ fn transport_nested_list_roundtrip() {
     let inner1 =
         ExprValue::make_list(vec![ExprValue::Int(1), ExprValue::Int(2)], ExprType::INT).unwrap();
     let inner2 = ExprValue::make_list(vec![ExprValue::Int(3)], ExprType::INT).unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT)).unwrap();
+    let v =
+        ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT).unwrap()).unwrap();
     let json = v.to_json_transport();
     assert_eq!(json["type"], "list[list[int]]");
     assert!(json["value"][0].is_array());
@@ -881,7 +1044,8 @@ fn to_string_list_nested() {
         ExprValue::make_list(vec![ExprValue::Int(1), ExprValue::Int(2)], ExprType::INT).unwrap();
     let inner2 =
         ExprValue::make_list(vec![ExprValue::Int(3), ExprValue::Int(4)], ExprType::INT).unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT)).unwrap();
+    let v =
+        ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT).unwrap()).unwrap();
     assert_eq!(v.to_display_string(), "[[1, 2], [3, 4]]");
 }
 #[test]
@@ -1015,7 +1179,8 @@ fn list_list_int() {
         ExprType::INT,
     )
     .unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT)).unwrap();
+    let v =
+        ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT).unwrap()).unwrap();
     assert_eq!(v.list_len(), Some(2));
     let elems = v.list_elements().unwrap();
     assert_eq!(elems[0].list_len(), Some(2));
@@ -1053,7 +1218,8 @@ fn list_nested() {
         ExprValue::make_list(vec![ExprValue::Int(1), ExprValue::Int(2)], ExprType::INT).unwrap();
     let inner2 =
         ExprValue::make_list(vec![ExprValue::Int(3), ExprValue::Int(4)], ExprType::INT).unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT)).unwrap();
+    let v =
+        ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT).unwrap()).unwrap();
     assert_eq!(v.expr_type().to_string(), "list[list[int]]");
 }
 
@@ -1069,7 +1235,11 @@ fn list_nested_int_float_mix() {
         ExprType::FLOAT,
     )
     .unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::FLOAT)).unwrap();
+    let v = ExprValue::make_list(
+        vec![inner1, inner2],
+        ExprType::list(ExprType::FLOAT).unwrap(),
+    )
+    .unwrap();
     // Inner int list should be promoted to float
     let elems = v.list_elements().unwrap();
     assert_eq!(elems[0].expr_type().to_string(), "list[float]");
@@ -1119,7 +1289,7 @@ fn repr_empty_list_path() {
 
 #[test]
 fn repr_empty_list_list_path() {
-    let v = ExprValue::make_list(vec![], ExprType::list(ExprType::PATH)).unwrap();
+    let v = ExprValue::make_list(vec![], ExprType::list(ExprType::PATH).unwrap()).unwrap();
     let r = v.repr_python();
     assert!(r.contains("[]"), "got: {r}");
 }
@@ -1136,7 +1306,10 @@ fn coerce_list_string_type() {
     )
     .unwrap();
     let coerced = v
-        .coerce(&ExprType::list(ExprType::STRING), PathFormat::Posix)
+        .coerce(
+            &ExprType::list(ExprType::STRING).unwrap(),
+            PathFormat::Posix,
+        )
         .unwrap();
     assert_eq!(coerced.expr_type().to_string(), "list[string]");
 }
@@ -1148,10 +1321,10 @@ fn coerce_nested_list_type() {
         ExprType::STRING,
     )
     .unwrap();
-    let v = ExprValue::make_list(vec![inner], ExprType::list(ExprType::STRING)).unwrap();
+    let v = ExprValue::make_list(vec![inner], ExprType::list(ExprType::STRING).unwrap()).unwrap();
     let coerced = v
         .coerce(
-            &ExprType::list(ExprType::list(ExprType::INT)),
+            &ExprType::list(ExprType::list(ExprType::INT).unwrap()).unwrap(),
             PathFormat::Posix,
         )
         .unwrap();
@@ -1170,7 +1343,11 @@ fn repr_list_list_path_with_format() {
         ExprType::PATH,
     )
     .unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::PATH)).unwrap();
+    let v = ExprValue::make_list(
+        vec![inner1, inner2],
+        ExprType::list(ExprType::PATH).unwrap(),
+    )
+    .unwrap();
     let r = v.repr_python();
     assert!(r.contains("type='list[list[path]]'"), "got: {r}");
     assert!(r.contains("path_format=PathFormat.POSIX"), "got: {r}");
@@ -1313,7 +1490,7 @@ fn coerce_list_int_with_type() {
     )
     .unwrap();
     let coerced = list
-        .coerce(&ExprType::list(ExprType::INT), PathFormat::Posix)
+        .coerce(&ExprType::list(ExprType::INT).unwrap(), PathFormat::Posix)
         .unwrap();
     assert_eq!(coerced.list_len(), Some(3));
     assert_eq!(coerced.expr_type().to_string(), "list[int]");
@@ -1324,10 +1501,11 @@ fn coerce_nested_list_int_with_type() {
     let inner1 =
         ExprValue::make_list(vec![ExprValue::Int(1), ExprValue::Int(2)], ExprType::INT).unwrap();
     let inner2 = ExprValue::make_list(vec![ExprValue::Int(3)], ExprType::INT).unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT)).unwrap();
+    let v =
+        ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::INT).unwrap()).unwrap();
     let coerced = v
         .coerce(
-            &ExprType::list(ExprType::list(ExprType::INT)),
+            &ExprType::list(ExprType::list(ExprType::INT).unwrap()).unwrap(),
             PathFormat::Posix,
         )
         .unwrap();
@@ -1376,7 +1554,11 @@ fn repr_list_list_path_with_windows_format() {
         ExprType::PATH,
     )
     .unwrap();
-    let v = ExprValue::make_list(vec![inner1, inner2], ExprType::list(ExprType::PATH)).unwrap();
+    let v = ExprValue::make_list(
+        vec![inner1, inner2],
+        ExprType::list(ExprType::PATH).unwrap(),
+    )
+    .unwrap();
     let r = v.repr_python();
     assert!(r.contains("type='list[list[path]]'"), "got: {r}");
     assert!(r.contains("path_format=PathFormat.WINDOWS"), "got: {r}");
@@ -1394,7 +1576,7 @@ fn repr_empty_list_path_exact() {
 
 #[test]
 fn repr_empty_list_list_path_exact() {
-    let v = ExprValue::make_list(vec![], ExprType::list(ExprType::PATH)).unwrap();
+    let v = ExprValue::make_list(vec![], ExprType::list(ExprType::PATH).unwrap()).unwrap();
     let r = v.repr_python();
     assert!(r.starts_with("ExprValue([]"), "got: {r}");
 }
@@ -1481,7 +1663,7 @@ fn from_transport_value_deeply_nested_rejected() {
     // Build a type list[list[...[int]...]] with 11 levels and matching nested JSON arrays
     let mut typ = ExprType::parse("int").unwrap();
     for _ in 0..11 {
-        typ = ExprType::list(typ);
+        typ = ExprType::list(typ).unwrap();
     }
     let mut json_val: serde_json::Value = serde_json::json!("42");
     for _ in 0..11 {
@@ -1502,35 +1684,35 @@ fn from_transport_value_deeply_nested_rejected() {
 fn empty_list_bool_preserves_elem_type() {
     let v = ExprValue::ListBool(vec![]);
     assert_eq!(v.list_elem_type(), Some(ExprType::BOOL));
-    assert_eq!(v.expr_type(), ExprType::list(ExprType::BOOL));
+    assert_eq!(v.expr_type(), ExprType::list(ExprType::BOOL).unwrap());
 }
 
 #[test]
 fn empty_list_int_preserves_elem_type() {
     let v = ExprValue::ListInt(vec![]);
     assert_eq!(v.list_elem_type(), Some(ExprType::INT));
-    assert_eq!(v.expr_type(), ExprType::list(ExprType::INT));
+    assert_eq!(v.expr_type(), ExprType::list(ExprType::INT).unwrap());
 }
 
 #[test]
 fn empty_list_float_preserves_elem_type() {
     let v = ExprValue::ListFloat(vec![]);
     assert_eq!(v.list_elem_type(), Some(ExprType::FLOAT));
-    assert_eq!(v.expr_type(), ExprType::list(ExprType::FLOAT));
+    assert_eq!(v.expr_type(), ExprType::list(ExprType::FLOAT).unwrap());
 }
 
 #[test]
 fn empty_list_string_preserves_elem_type() {
     let v = ExprValue::ListString(vec![], 0);
     assert_eq!(v.list_elem_type(), Some(ExprType::STRING));
-    assert_eq!(v.expr_type(), ExprType::list(ExprType::STRING));
+    assert_eq!(v.expr_type(), ExprType::list(ExprType::STRING).unwrap());
 }
 
 #[test]
 fn empty_list_path_preserves_elem_type() {
     let v = ExprValue::ListPath(vec![], PathFormat::Posix, 0);
     assert_eq!(v.list_elem_type(), Some(ExprType::PATH));
-    assert_eq!(v.expr_type(), ExprType::list(ExprType::PATH));
+    assert_eq!(v.expr_type(), ExprType::list(ExprType::PATH).unwrap());
 }
 
 #[test]
@@ -1540,14 +1722,17 @@ fn empty_list_roundtrip_via_make_list_preserves_type() {
     let original = ExprValue::ListString(vec![], 0);
     let hint = original.list_elem_type().unwrap();
     let rebuilt = ExprValue::make_list(vec![], hint).unwrap();
-    assert_eq!(rebuilt.expr_type(), ExprType::list(ExprType::STRING));
+    assert_eq!(
+        rebuilt.expr_type(),
+        ExprType::list(ExprType::STRING).unwrap()
+    );
 }
 
 #[test]
 fn empty_list_list_with_int_hint_preserves_type() {
     let v = ExprValue::ListList(vec![], ExprType::INT, 0);
     assert_eq!(v.list_elem_type(), Some(ExprType::INT));
-    assert_eq!(v.expr_type(), ExprType::list(ExprType::INT));
+    assert_eq!(v.expr_type(), ExprType::list(ExprType::INT).unwrap());
 }
 
 #[test]
@@ -1635,7 +1820,7 @@ fn repr_python_escapes_inside_list_elements() {
             ExprValue::String("it's".to_string()),
             ExprValue::String("a\nb".to_string()),
         ],
-        ExprType::list(ExprType::STRING),
+        ExprType::list(ExprType::STRING).unwrap(),
     )
     .unwrap();
     // CPython selects a delimiter per element, so the two differ:
@@ -1678,7 +1863,7 @@ fn repr_python_escapes_inside_list_of_path_elements() {
             "/a\nb".to_string(),
             PathFormat::Windows,
         )],
-        ExprType::list(ExprType::PATH),
+        ExprType::list(ExprType::PATH).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -1691,12 +1876,12 @@ fn repr_python_escapes_inside_list_of_path_elements() {
 fn repr_python_escapes_inside_a_nested_list() {
     let inner = ExprValue::make_list(
         vec![ExprValue::String("a\nb".to_string())],
-        ExprType::list(ExprType::STRING),
+        ExprType::list(ExprType::STRING).unwrap(),
     )
     .unwrap();
     let v = ExprValue::make_list(
         vec![inner],
-        ExprType::list(ExprType::list(ExprType::STRING)),
+        ExprType::list(ExprType::list(ExprType::STRING).unwrap()).unwrap(),
     )
     .unwrap();
     assert_eq!(

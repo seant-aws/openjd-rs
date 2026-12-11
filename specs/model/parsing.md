@@ -7,19 +7,19 @@ Parsing is the entry point to the crate — all other operations work on the par
 
 ```rust
 pub fn decode_job_template(
-    template: serde_yaml::Value,
+    template: serde_json::Value,
     supported_extensions: Option<&[&str]>,
     caller_limits: &CallerLimits,
 ) -> Result<JobTemplate, ModelError>
 
 pub fn decode_environment_template(
-    template: serde_yaml::Value,
+    template: serde_json::Value,
     supported_extensions: Option<&[&str]>,
     caller_limits: &CallerLimits,
 ) -> Result<EnvironmentTemplate, ModelError>
 
 pub fn decode_template(
-    template: serde_yaml::Value,
+    template: serde_json::Value,
     supported_extensions: Option<&[&str]>,
     caller_limits: &CallerLimits,
 ) -> Result<DecodedTemplate, ModelError>
@@ -28,7 +28,7 @@ pub fn document_string_to_object(
     document: &str,
     doc_type: DocumentType,
     caller_limits: &CallerLimits,
-) -> Result<serde_yaml::Value, ModelError>
+) -> Result<serde_json::Value, ModelError>
 ```
 
 ### Types
@@ -47,18 +47,48 @@ pub enum DecodedTemplate {
 
 ## Decode Pipeline
 
-The `decode_*` functions run passes 1–9 of the template processing pipeline. Passes 1–4
-live in the `parse` module; passes 5–9 live in the `validate_v2023_09` module (see
+The `decode_*` functions run passes 1–11 of the template processing pipeline. Passes 1–4
+live in the `parse` module; passes 5–11 live in the `validate_v2023_09` module (see
 [validation.md](validation.md)).
 
 ### Pass 1: Raw Parsing
 
-`document_string_to_object` parses a raw string into a `serde_yaml::Value` tree. The
-`DocumentType` parameter selects JSON or YAML parsing. This pass catches syntax errors
+`document_string_to_object` parses a raw string into a `serde_json::Value` tree. The
+`DocumentType` parameter selects the parser: `serde_json::from_str` for JSON, or
+`serde_saphyr::from_str_with_options` for YAML, which deserializes YAML straight into a
+`serde_json::Value` with a nesting-depth budget of `MAX_DOCUMENT_DEPTH` (128). This pass catches syntax errors
 (malformed YAML, invalid JSON).
 
+The two formats stop at different depths, counting the top-level object as one level:
+
+- YAML parses a document nested up to 128 containers deep. A deeper one fails with
+  `... budget breached: Depth { depth: 129 } ...`. Parsing one at the limit takes up to
+  about 3.25 MiB of stack in a debug build and up to 512 KiB in a release build, for
+  nested mappings (measured on Linux aarch64); nested sequences take somewhat less.
+- JSON parses a document nested up to 127 containers deep, the limit of `serde_json`'s own
+  recursion check, which `MAX_DOCUMENT_DEPTH` does not set. A deeper one fails with
+  `... recursion limit exceeded at line 1 column N`.
+
+`test_parse.rs` pins both limits.
+
+Booleans, nulls and non-finite floats in YAML resolve by the YAML 1.2 Core schema, with
+strict booleans:
+
+- `true`, `True`, `TRUE`, `false`, `False` and `FALSE` are booleans.
+- `null`, `Null`, `NULL`, `~` and an empty value are null.
+- Every Core spelling of a non-finite float (for example `.nan`, `.NaN`, `+.Inf`, `-.INF`)
+  becomes a string in lowercase form (`.nan`, `.inf` or `-.inf`), so that field validation
+  can report it.
+- Any other spelling, such as `yes`, `on`, `tRUE` or `.nAn`, is a string.
+- A `!!bool` or `!!float` tag on a value that isn't one of that type's Core spellings, such as
+  `!!bool tRUE` or `!!float .NAn`, is a syntax error.
+
+Integers don't strictly follow the Core schema: `1_000` and `0b101` are read as integers, and
+`0755` as the float 755.0. Job parameter files and `--tasks` files in the CLI resolve scalars
+the same way.
+
 Callers typically handle this pass themselves — the `decode_*` functions accept a
-pre-parsed `serde_yaml::Value`.
+pre-parsed `serde_json::Value`.
 
 ### Pass 2: Version Dispatch
 
@@ -76,12 +106,43 @@ Unrecognized versions produce `ModelError::UnsupportedSchema`.
 
 ### Pass 3: Serde Deserialization
 
-The value tree is deserialized into the appropriate struct via `serde_yaml::from_value`.
+The value tree, a `serde_json::Value`, is deserialized into the appropriate struct with
+`serde_path_to_error::deserialize`.
 All template types use `#[serde(deny_unknown_fields)]`, so unexpected fields produce errors.
+A failure is a `ModelError::DecodeValidation` naming where it is, with the path written as
+model validation errors write it: `'jobtemplate-2023-09' failed checks: steps[1] -> script ->
+actions -> onRun -> bogus: unknown field ...`. An unknown key's path ends at the key (`bogus: unknown field ...` for one at the top), and
+a missing key of the document itself has no path (``failed checks: missing field `steps` ``).
+A value that a custom deserializer below reads whole, such as a task parameter definition, is
+located at that value, not inside it.
 
 Custom deserializers handle:
 - **`ExtensionName`** — Validates regex pattern during deserialization
-- **`FormatString`** — Parses `{{...}}` interpolation syntax
+- **`FormatString`** — Parses `{{...}}` interpolation syntax. It takes only a string: a
+  format-string field such as the job `name`, an action's `command` and `args`, an
+  environment variable value, or embedded-file `data` refuses a number or boolean
+  (``name: invalid type: integer `5`, expected a string`` for `name: 5`), as Template Schemas §7.3 makes a
+  format string a string. In YAML, a plain scalar is a number or a boolean when Pass 1
+  resolves it as one, so `name: 1e3` and `name: 0o17` are refused, while `name: yes` is the
+  string `yes`. A non-finite float reaches this pass as its lowercase text (Pass 1), so
+  `name: .inf` is the string `.inf`. The Python implementation resolves plain scalars by
+  the YAML 1.1 type rules, which differ from Pass 1 in many spellings, so an unquoted scalar
+  that the two type differently gives opposite results in a format-string field. Python
+  accepts, and openjd-rs refuses, a scalar that is a string in YAML 1.1 and a number for
+  Pass 1, for example `1e3`, `1.5e3`, `0o17`, `08` and `+.5`. Python refuses, and openjd-rs
+  accepts, a scalar that is a boolean, number or timestamp in YAML 1.1 and a string for
+  Pass 1, for example `yes`, `off`, `.inf`, `1_000.5`, `1:30` and `2001-12-14`. These are
+  examples, not the full set, which follows from the YAML 1.1 type definitions. A quoted
+  value is a string in both, so quoting gives the same result in both
+- **`numeric_format_string`** — The fields whose schema is a number or a numeric format
+  string: an action `timeout` (§5, and a SimpleAction's in §8), `notifyPeriodInSeconds`
+  (§5.3.2), and an amount requirement's `min` and `max` (§3.3.1) on the template types,
+  and `timeout` and `notifyPeriodInSeconds` on the job types (a job amount holds a resolved
+  `f64`). A string is the format string, and a number or boolean becomes its text as Rust
+  renders it (`2.50` becomes `2.5`, `30.0` becomes `30`, `true` becomes `true`), so the
+  field's numeric validation reports a value that is not a number with a located message
+  (for example `steps[0] -> script -> actions -> onRun: timeout must be a positive
+  integer.`)
 - **`JobParameterDefinition`** — Case-insensitive `type` field matching, strips `type` before
   delegating to variant-specific deserialization
 - **`TaskParameterDefinition`** — Uses serde's `#[serde(tag = "type")]`
@@ -90,6 +151,10 @@ Custom deserializers handle:
   format string (`IntRange::List`, `FloatRange::List`, and the CHUNK[INT] chunks counts)
 - **`FlexInt`/`FlexFloat`** — Accepts multiple YAML value representations
 - **`BoolValue`** — Accepts boolean, numeric, and string representations
+- **`EnvironmentParameterDefinition`**, **`EnvironmentParameterValue`** (ENV_PARAMS) — see
+  [template-types.md](template-types.md#environment-parameters-45-env_params)
+- **`ExprField`** (ENV_PARAMS `enableIf`) — see
+  [template-types.md](template-types.md#expression-fields-76)
 
 ### Pass 4: Extension Resolution
 
@@ -100,11 +165,16 @@ defaults to an empty set — no extensions are supported.
 
 The resulting extension set is stored in a `ValidationContext`.
 
+`ENV_PARAMS` (RFC 0010) is accepted here only when the caller sets
+`CallerLimits::accept_unreleased_env_params` and `supported_extensions` lists it. Otherwise a
+template that lists it fails here with "Unsupported extension names: ENV_PARAMS", as for an
+unknown name (see [README.md](README.md#specification-version-coverage)).
+
 An empty `extensions: []` list is rejected for both job and environment templates during
 pass 4 with a `DecodeValidation` error. If a template does not use any extensions, the
 `extensions` field should be omitted entirely.
 
-### Passes 5–9: Validation
+### Passes 5–11: Validation
 
 The deserialized template is passed through the multi-pass validation pipeline
 (see [validation.md](validation.md)). Validation errors are accumulated and returned
@@ -112,9 +182,9 @@ as a single `ModelError::DecodeValidation` or `ModelError::ModelValidation`.
 
 ## Design Decisions
 
-### serde_yaml::Value as Input Type
+### serde_json::Value as Input Type
 
-The decode functions accept `serde_yaml::Value` rather than `&str` because:
+The decode functions accept `serde_json::Value` rather than `&str` because:
 
 1. Callers may need to inspect the raw value tree before decoding (e.g., to read
    `specificationVersion` for routing)

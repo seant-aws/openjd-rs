@@ -30,25 +30,44 @@ src/
 │   ├── parameters.rs         # Job parameter definitions (§2.1-2.4)
 │   ├── expr_parameters.rs    # EXPR extension parameter types (§2.9-2.16)
 │   ├── task_parameters.rs    # Task parameter definitions (§3.4)
-│   ├── step.rs               # StepTemplate, SimpleAction (§3)
-│   ├── environment.rs        # Environment, EmbeddedFile (§4, §6)
+│   ├── step.rs               # StepTemplate, StepDependency, SimpleAction (§3)
+│   ├── environment.rs        # Environment, EnvironmentActivation, EmbeddedFile (§4, §6)
+│   ├── env_parameters.rs     # EnvironmentParameterDefinition / Value (§4.5, ENV_PARAMS)
+│   ├── expr_field.rs         # ExprField and the expression-field checker (§7.6)
 │   ├── actions.rs            # Action, CancelationMode (§5)
 │   ├── host_requirements.rs  # HostRequirements (§3.3)
+│   ├── numeric_format_string.rs # Number-or-format-string fields (timeout, notifyPeriodInSeconds, amount min/max)
 │   ├── constrained_strings.rs # Identifier, Description, ExtensionName (§7)
 │   └── validate_v2023_09/    # Validation pipeline for 2023-09 revision
 │       ├── mod.rs            # Orchestrator
-│       ├── limits.rs         # Pass 2: EffectiveLimits enforcement
-│       ├── structure.rs      # Pass 3: Structural validation via EffectiveRules
-│       ├── feature_bundle_1.rs # Pass 4: FEATURE_BUNDLE_1 gating
-│       ├── format_strings.rs # Pass 5: Format string reference validation
-│       ├── task_chunking.rs  # Pass 6: TASK_CHUNKING gating
+│       ├── limits.rs         # Pass 5: EffectiveLimits enforcement
+│       ├── structure.rs      # Pass 6: Structural validation via EffectiveRules
+│       ├── feature_bundle_1.rs # Pass 7: FEATURE_BUNDLE_1 gating
+│       ├── format_strings/   # Pass 8: Format string reference validation
+│       │   ├── mod.rs        # Entry points: Job Template, Environments, Steps, parameter space, Environment Template
+│       │   ├── scope.rs      # Symbol tables and scopes (FsCtx), Step `let` scopes
+│       │   ├── lets.rs       # `let` binding validation and evaluation
+│       │   ├── eval.rs       # FsEval, format string checks, error reporting
+│       │   ├── constraints.rs # Resolved-value constraints (ResolvedConstraint)
+│       │   ├── actions.rs    # Step scripts, Environment bodies, actions and their timing
+│       │   ├── host_requirements.rs # hostRequirements format strings and expressions
+│       │   ├── env_params.rs # ENV_PARAMS: known enableIf values, defaults, entry values, enableIf
+│       │   └── carried_forward.rs # Job creation's re-checks of resolved values
+│       ├── task_chunking.rs  # Pass 9: TASK_CHUNKING gating
+│       ├── wrap_actions.rs   # Pass 10: WRAP_ACTIONS gating
+│       ├── env_params.rs     # Pass 11: ENV_PARAMS gating and structural checks; pass 8's Job Environment index
 │       └── helpers.rs        # Shared regex patterns, constants, utilities
 └── job/                      # Instantiated job types (phase 2)
     ├── mod.rs                # Job, Step, StepScript, Environment, etc.
+    ├── environment_status.rs # Step::environment_statuses and its types (ENV_PARAMS)
     ├── create_job/           # Job creation pipeline
     │   ├── mod.rs            # create_job() entry point
     │   ├── parameters.rs     # Parameter merging, preprocessing, symbol table
     │   ├── instantiate.rs    # Template → job type conversion
+    │   ├── env_params.rs     # ENV_PARAMS: the §7.4.1 step functions, effective values
+    │   ├── statuses.rs       # Each Step's Environment statuses and values, the single-layer rule
+    │   ├── host_requirements.rs # Host requirement resolution
+    │   ├── staged.rs         # Job-creation errors filed by §7.4.1 step, Step and position
     │   └── ranges.rs         # Range expression evaluation
     ├── step_param_space.rs   # Lazy parameter space iteration
     └── step_dependency_graph.rs # Step dependency graph
@@ -90,7 +109,8 @@ The crate re-exports a curated public API from `lib.rs`:
 | Dependency | Purpose |
 |------------|--------|
 | `openjd-expr` | Expression evaluation, format strings, symbol tables, ExprValue/ExprType |
-| `serde` + `serde_yaml` + `serde_json` | YAML/JSON deserialization with `deny_unknown_fields` |
+| `serde` + `serde_json` + `serde-saphyr` | YAML/JSON deserialization with `deny_unknown_fields`: `serde-saphyr` reads YAML into a `serde_json::Value`, and serde_json deserializes that into the template types |
+| `serde_path_to_error` | The location of a decode error (see [parsing.md](parsing.md#pass-3-serde-deserialization)) |
 | `indexmap` | Insertion-ordered maps for deterministic output |
 | `thiserror` | Ergonomic error type derivation |
 | `regex` | Capability name validation, let binding self-reference detection |

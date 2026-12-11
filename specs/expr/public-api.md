@@ -53,9 +53,9 @@ openjd_expr                 — crate root; most commonly used items re-exported
 ├── range_expr              — RangeExpr, IntRange, RangeExprError
 ├── symbol_table            — SymbolTable, SymbolTableEntry, SymbolTableError,
 │                             SerializedSymbolTable, MAX_SYMBOL_TABLE_ENTRIES
-├── types                   — ExprType, TypeCode
+├── types                   — ExprType, TypeCode, TypeFitError, MAX_TYPE_DEPTH
 ├── uri_path                — URI-aware path helpers (module-path-only)
-└── value                   — ExprValue, Float64, ListIter, format_float
+└── value                   — ExprValue, ValueFitError, Float64, ListIter, format_float
 ```
 
 The `functions::*` submodules hold the individual function implementations
@@ -92,7 +92,8 @@ impl ParsedExpression {
     ///
     /// Long inputs (>200 bytes) are parsed on a dedicated 32 MB-stack
     /// worker thread to survive recursive-descent depth on debug builds;
-    /// this is transparent to the caller.
+    /// this is transparent to the caller. On wasm32, which can't spawn
+    /// threads, every input is parsed on the caller's thread.
     pub fn new(expr: &str) -> Result<ParsedExpression, ExpressionError>;
 
     /// Parse an expression under a caller-supplied profile.
@@ -124,7 +125,10 @@ impl ParsedExpression {
     /// If the expression is exactly a simple dotted name (e.g. `Param.Name`),
     /// return that name. Returns None for anything more complex — arithmetic,
     /// function calls, subscripts, etc. Callers use this to detect the
-    /// "just a lookup" case and skip full evaluation.
+    /// "just a lookup" case and skip full evaluation. It reads the AST, so
+    /// `(Param.Name)` also returns `Some("Param.Name")`; to check that an
+    /// interpolation is written as a bare reference (a template without
+    /// EXPR), use `FormatString::has_complex_expressions`.
     pub fn as_name_lookup(&self) -> Option<&str>;
 
     // ── Shortcut evaluation ──
@@ -225,9 +229,14 @@ pub const DEFAULT_OPERATION_LIMIT: usize = 10_000_000;
 pub const MAX_EXPRESSION_DEPTH: usize = 64;
 
 /// Maximum source length (in bytes) for a single `ParsedExpression::new`
-/// call. Sized to leave generous headroom on a debug-profile 32 MB
-/// parser-thread stack.
+/// call. Bounds the parser's stack use (with its `stacker` feature and the
+/// 32 MB parser thread) and its work (see parser.md, Depth Limit).
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_PARSE_INPUT_LEN: usize = 64 * 1024;
+/// On wasm32 the parser runs on the caller's stack, and the cap bounds its
+/// use of the engine's call stack (see parser.md, Depth Limit, "wasm32").
+#[cfg(target_arch = "wasm32")]
+pub const MAX_PARSE_INPUT_LEN: usize = 512;
 ```
 
 Additional per-module caps (see each module section below):
@@ -237,6 +246,7 @@ Additional per-module caps (see each module section below):
 - `range_expr::MAX_RANGE_EXPR_CHUNKS` (50,000 — elements parsed, and runs in the canonical form of every value)
 - `range_expr::MAX_RANGE_EXPR_LEN` (`i64::MAX` — bound on the number of values, not a heap cap)
 - `symbol_table::MAX_SYMBOL_TABLE_ENTRIES` (100,000 — transport-only)
+- `types::MAX_TYPE_DEPTH` (64 — the deepest an `ExprType` can be; a parsed type is at most 11 deep, 31 comprehensions over an unresolved value, each the body of the next, type as 63; deeper contrived types fail validation)
 
 All caps are orders of magnitude above any legitimate usage and exist to
 reject pathological inputs early, before they allocate.
@@ -275,7 +285,10 @@ pub enum HostContext {
     #[default]
     None,
     /// Host-context signatures registered with stub implementations that
-    /// return `Unresolved(T)`. Use at template-validation time.
+    /// return `Unresolved(T)`, and the functions that read a literal string
+    /// as a path (`path`, `with_number(string, int)`) returning
+    /// `unresolved[T]`, because the worker's path format isn't known. Use
+    /// at template-validation time.
     Unresolved,
     /// Real implementations with a path mapper registered. Use at
     /// runtime.
@@ -466,16 +479,17 @@ impl FunctionLibrary {
     /// signature's type (`list[T3]`, or `list[T2]` for the range overloads).
     /// Any other call with an argument of unknown type (`any`, a bare type
     /// variable) that matches a signature is `any`; one that matches none
-    /// is `None`.
+    /// is `Ok(None)`. `TypeTooDeep` when the return type would be deeper
+    /// than `MAX_TYPE_DEPTH`.
     pub fn derive_return_type(
         &self, name: &str, arg_types: &[ExprType],
-    ) -> Option<ExprType>;
+    ) -> Result<Option<ExprType>, ExpressionError>;
 
     /// Static type-checking for property access: `x.name`.
     /// Looks up `__property_name__(base_type)` in the library.
     pub fn get_property_type(
         &self, base_type: &ExprType, property_name: &str,
-    ) -> Option<ExprType>;
+    ) -> Result<Option<ExprType>, ExpressionError>;
 }
 ```
 
@@ -540,15 +554,32 @@ impl ExprType {
 Constructors + queries:
 
 ```rust
+/// The deepest an `ExprType` can be. Lists, unions and signatures count a
+/// level each; `unresolved[T]` is as deep as `T`. Equal to
+/// `MAX_EXPRESSION_DEPTH`; 31 comprehensions over an unresolved value, each
+/// the body of the next (63 levels), are the most that validate, and a
+/// contrived template
+/// that types deeper fails validation (type-system.md § Depth limit).
+/// Re-exported at the crate root.
+pub const MAX_TYPE_DEPTH: usize = 64;
+
 impl ExprType {
+    // Every constructor, and every operation below that builds a type,
+    // returns `ExpressionErrorKind::TypeTooDeep` for a result deeper than
+    // `MAX_TYPE_DEPTH`. No `ExprType` is ever deeper, so the recursive
+    // walks (`==`, `Hash`, `Display`, `Drop`, `satisfies`, coercion) are
+    // bounded and cannot overflow the stack.
+
     /// Construct with normalization. Prefer the named constructors below
     /// unless you're building a generic type dynamically.
-    pub fn new(code: TypeCode, params: Vec<ExprType>) -> Self;
+    pub fn new(code: TypeCode, params: Vec<ExprType>) -> Result<Self, ExpressionError>;
 
-    pub fn list(elem: ExprType) -> Self;
-    pub fn union(types: Vec<ExprType>) -> Self;
-    pub fn unresolved(constraint: ExprType) -> Self;
-    pub fn signature(param_types: Vec<ExprType>, return_type: ExprType) -> Self;
+    pub fn list(elem: ExprType) -> Result<Self, ExpressionError>;
+    pub fn union(types: Vec<ExprType>) -> Result<Self, ExpressionError>;
+    pub fn unresolved(constraint: ExprType) -> Result<Self, ExpressionError>;
+    pub fn signature(
+        param_types: Vec<ExprType>, return_type: ExprType,
+    ) -> Result<Self, ExpressionError>;
 
     pub fn code(&self) -> TypeCode;
     pub fn params(&self) -> &[ExprType];
@@ -572,6 +603,13 @@ impl ExprType {
     /// See `specs/expr/type-system.md` § Satisfaction.
     pub fn satisfies(&self, target: &ExprType) -> bool;
 
+    /// Whether an expression of this static type fits `target` with no
+    /// conversion except `int` to `float`, element-wise. `unresolved[U]`
+    /// reads as `U`; where `target` does not admit `nulltype`, `nulltype`
+    /// is an error and `U?` fits when `U` does.
+    /// See `specs/expr/type-system.md` § Fitting with int widening.
+    pub fn fit_with_int_widening(&self, target: &ExprType) -> Result<(), TypeFitError>;
+
     // ── Signature access (debug-asserts on `code == Signature`) ──
     pub fn sig_params(&self) -> &[ExprType];
     pub fn sig_return(&self) -> &ExprType;
@@ -591,23 +629,35 @@ impl ExprType {
         &self, other: &ExprType,
     ) -> Option<HashMap<TypeCode, ExprType>>;
 
-    /// Substitute type variables with concrete types.
-    pub fn substitute(&self, bindings: &HashMap<TypeCode, ExprType>) -> ExprType;
+    /// Substitute type variables with concrete types. `TypeTooDeep` when a
+    /// deep binding takes the result past `MAX_TYPE_DEPTH`.
+    pub fn substitute(
+        &self, bindings: &HashMap<TypeCode, ExprType>,
+    ) -> Result<ExprType, ExpressionError>;
 
     /// Convenience: match + substitute on the return type in one call.
-    pub fn resolve_call(&self, arg_types: &[ExprType]) -> Option<ExprType>;
+    /// `Ok(None)` when the arguments do not match.
+    pub fn resolve_call(
+        &self, arg_types: &[ExprType],
+    ) -> Result<Option<ExprType>, ExpressionError>;
 
     // ── Parsing ──
 
     /// Parse a spec-form type string: `"int"`, `"list[string]"`,
-    /// `"int?"`, `"int | string"`, `"(int, int) -> int"`, etc.
+    /// `"int?"`, `"int | string"`, `"(int, int) -> int"`, etc. `Display`
+    /// writes a signature in a union or a nullable in parentheses,
+    /// `"((int) -> int) | string"`, `"((int) -> int)?"`, and `parse` reads
+    /// that form (type-system.md § Text form). Stops at 10
+    /// levels of nesting, so a parsed type is at most 11 deep.
     pub fn parse(s: &str) -> Result<ExprType, String>;
 }
 ```
 
 `ExprType` implements `PartialEq` / `Eq` / `Hash` / `Display` / `Serialize`.
 Display produces the canonical spec form (e.g., `"list[int]"`, `"int?"`,
-`"int | string"`, `"(int) -> string"`).
+`"int | string"`, `"(int) -> string"`, `"((int) -> int) | string"`). For a
+type `parse` can build, `parse` reads that text back to the same type
+whenever it nests no deeper than `parse`'s limit (type-system.md § Text form).
 
 **Normalization invariants** (enforced by constructors and preserved by
 `new`):
@@ -620,8 +670,18 @@ Display produces the canonical spec form (e.g., `"list[int]"`, `"int?"`,
 - Single-member unions unwrap to that member.
 
 These mirror the EXPR spec's Union Type Normalization and Unknown Type
-Normalization rules, so `ExprType::union(vec![a, b])` always produces
-the spec's canonical form.
+Normalization rules, so the `Ok` value of `ExprType::union(vec![a, b])`
+is always the spec's canonical form.
+
+### `TypeFitError`
+
+```rust
+/// Why a static type does not fit under `ExprType::fit_with_int_widening`.
+pub enum TypeFitError {
+    NullType,             // `nulltype`, where the target does not admit it
+    Mismatch(ExprType),   // the type checked (`unresolved[U]` read as `U`)
+}
+```
 
 ## Values (`value::*`)
 
@@ -734,7 +794,9 @@ impl ExprValue {
     /// carries the joined element type. A `Null` or an `Unresolved`
     /// element is rejected: a list cannot hold `null`, and `make_list`
     /// constructs concrete lists (the
-    /// evaluator hoists unknown-element list expressions instead).
+    /// evaluator hoists unknown-element list expressions instead). A list
+    /// of lists whose element type is already `MAX_TYPE_DEPTH` deep is
+    /// `TypeTooDeep`.
     pub fn make_list(
         elements: Vec<ExprValue>, hint_type: ExprType,
     ) -> Result<Self, ExpressionError>;
@@ -751,7 +813,11 @@ impl ExprValue {
     // ── Coercion ──
 
     /// Coerce a string into the target type. Used by the job-parameter
-    /// pipeline to turn CLI string inputs into typed parameters.
+    /// pipeline to turn CLI string inputs into typed parameters. For an
+    /// `int` or `float` target, white space around the number (Unicode
+    /// `White_Space`, what `str::trim` removes) is ignored, and a `float`
+    /// keeps its text without it; errors quote `s` as given. See
+    /// values.md § from_str_coerce.
     pub fn from_str_coerce(
         s: &str, target: &ExprType, path_format: PathFormat,
     ) -> Result<Self, String>;
@@ -768,13 +834,25 @@ impl ExprValue {
     /// variables, `noreturn`, `unresolved[T]`, signatures) are rejected.
     /// In an unresolved source constraint, unbound type variables read as
     /// wildcards: `unresolved[list[T1]]` coerces as `unresolved[list[any]]`.
+    /// An unresolved result type past `MAX_TYPE_DEPTH` (only a target that
+    /// deep can make one) is the `TypeTooDeep` message.
     /// See `specs/expr/values.md` § Coercion.
     pub fn coerce(
         self, target: &ExprType, path_format: PathFormat,
     ) -> Result<Self, String>;
 
+    /// This concrete value where `target` is required, converting nothing
+    /// except `int` to `float`, element-wise; `null` is an error unless
+    /// `target` admits `nulltype`. See `specs/expr/type-system.md` § Fitting with
+    /// int widening.
+    pub fn fit_with_int_widening(self, target: &ExprType) -> Result<ExprValue, ValueFitError>;
+
     // ── Queries ──
 
+    /// The value's type. A `ListList` whose element type hint is already
+    /// `MAX_TYPE_DEPTH` deep (only a value built through the enum variant
+    /// can hold one; `make_list` rejects such a list) is `list[any]`, since
+    /// `list[hint]` would be too deep.
     pub fn expr_type(&self) -> ExprType;
     pub fn type_name(&self) -> &'static str;
     pub fn is_list(&self) -> bool;
@@ -829,6 +907,16 @@ impl From<&str> for ExprValue;
 impl From<ExprType> for ExprValue;   // wraps as `ExprValue::Unresolved(t)`
 ```
 
+### `ValueFitError`
+
+```rust
+/// Why a value does not fit under `ExprValue::fit_with_int_widening`.
+pub enum ValueFitError {
+    Null,                 // `null`, where the target does not admit `nulltype`
+    Mismatch(ExprType),   // the value's type
+}
+```
+
 ### `ListIter`
 
 ```rust
@@ -852,12 +940,25 @@ Accessible as `openjd_expr::value::ListIter` (not re-exported at the crate root)
 ### `format_float`
 
 ```rust
-/// Format an `f64` in the canonical spec form used by
-/// `Float64::to_display_string`. Exponent notation outside the range
-/// `[1e-4, 1e16)`, with an explicit sign and at least two exponent digits;
-/// "0.0" for zero; preserves exact decimal where possible.
+/// Write a float the way CPython's `repr(float)` writes it (Expression
+/// Language §1.3.4): the fewest significant digits that read back as the same
+/// `f64`; of several such strings, the one nearest the exact value; and of
+/// two equally near, the one whose last digit is even.
+/// Fixed point (`2.0`, `0.0001`, `1000000000000000.0`) when
+/// `1e-4 <= |f| < 1e16`, otherwise exponent notation with an explicit sign
+/// and at least two exponent digits (`1e+16`, `1e-05`). Zero is always
+/// `0.0`, the one intended difference from `repr`. A non-finite value, which
+/// a `Float64` never holds, is written as Rust writes it (`NaN`, `inf`).
 pub fn value::format_float(f: f64) -> String;
 ```
+
+The digits come from the `ryu` crate. Rust's own `{}` shortest form rounds a
+tie between two equally near strings upward (`1000000000000000.3` for 1000000000000000.25) where `repr` rounds
+half to even (`1000000000000000.2`).
+`tests/integration/test_float_repr_cpython.rs` compares `format_float`, and the
+display of a computed float, against `repr` for about 6,900 doubles recorded
+from CPython in `tests/integration/data/float_repr_cpython.txt` by
+`scripts/generate_float_repr_fixture.py`.
 
 ## Symbol Table (`symbol_table::*`)
 
@@ -969,6 +1070,7 @@ impl SerializedSymbolTable {
 
     pub fn as_value(&self) -> &serde_json::Value;
 }
+
 ```
 
 ### `symtab!` Macro
@@ -1069,11 +1171,15 @@ impl FormatString {
     ) -> Result<(), ExpressionError>;
 
     /// Does this format string contain any non-simple-name interpolation?
-    /// A cheap check for "can I skip the EXPR extension type-check pass?"
+    /// A simple name is written as a dotted name, with white space allowed
+    /// between its tokens; `{{ (Param.X) }}` is not one. A cheap check for
+    /// "can I skip the EXPR extension type-check pass?"
     pub fn has_complex_expressions(&self) -> bool;
 
-    /// Names of the symbols referenced by simple-name interpolations.
-    /// Complex expressions are skipped.
+    /// Names of the symbols referenced by interpolations whose expression
+    /// is a dotted-name lookup. Other expressions are skipped. A name in
+    /// parentheses is included, although `has_complex_expressions` counts
+    /// it as complex: this reads the expression's meaning, not its spelling.
     pub fn expression_names(&self) -> Vec<&str>;
 
     /// True iff this format string contains no `{{...}}` interpolations.
@@ -1096,7 +1202,15 @@ impl FormatString {
 
     /// Copy only the symbols this format string uses from `source` into
     /// `dest`. Used by the model crate to build the filtered
-    /// `resolved_symtab` on resolved environments.
+    /// `resolved_symtab` on resolved environments. Never errors. A symbol
+    /// that resolves to a value whose path conflicts with an entry already
+    /// in `dest` (a value at one of its prefixes, or a table at its path)
+    /// is skipped, leaving `dest` unchanged. A symbol that resolves to a
+    /// table is inserted into `dest` under the symbol's full text as one
+    /// key: for a one-segment symbol this replaces `dest`'s entry at that
+    /// name, and a dotted symbol becomes a top-level entry whose name
+    /// contains dots, which `get` does not find (item 18 of §3 of
+    /// `reports/expr-quality-evaluation-report.md`).
     pub fn copy_used_symtab_values(
         &self, source: &SymbolTable, dest: &mut SymbolTable,
     );
@@ -1106,8 +1220,14 @@ impl std::fmt::Display for FormatString;  // displays the raw source
 impl PartialEq for FormatString;          // compares the raw source only
 impl Eq for FormatString;
 impl std::hash::Hash for FormatString;    // hashes the raw source only
-impl<'de> serde::Deserialize<'de> for FormatString;  // accepts str/int/float/bool
+impl<'de> serde::Deserialize<'de> for FormatString;  // accepts a string only
 ```
+
+`FormatString` deserializes from a string and parses it with `FormatString::new`.
+Any other value, such as a JSON or YAML number, boolean, or `null`, fails with
+serde's `invalid type: ..., expected a string` error, because a Format String
+is a string (Template Schemas §7.3). See
+[format-string.md](format-string.md#serde-integration).
 
 ```rust
 /// Options for `FormatString::resolve_with` / `resolve_string_with` /
@@ -1216,7 +1336,8 @@ pub const format_string::MAX_STATIC_RESOLVED_VALUE_LEN: usize = 10 * 1024 * 1024
 
 /// Escape `{{` and `}}` in a string so the format-string parser treats
 /// them as literals — necessary when synthesizing format strings from
-/// user input that may contain double braces.
+/// user input that may contain double braces. A lone `{` directly before
+/// `}}` is escaped too.
 pub fn escape_format_string(value: &str) -> String;
 ```
 
@@ -1256,25 +1377,28 @@ impl IntRange {
     pub fn start(&self) -> i64;
     pub fn end(&self) -> i64;
     pub fn step(&self) -> i64;
-    pub fn len(&self) -> usize;
+    /// The exact number of values, at most MAX_RANGE_EXPR_LEN, as a u64
+    /// on every target (see RangeExpr::len).
+    pub fn len(&self) -> u64;
     pub fn is_empty(&self) -> bool;
     pub fn contains(&self, value: i64) -> bool;
     pub fn iter(&self) -> impl Iterator<Item = i64> + '_;
-    pub fn get(&self, index: usize) -> Option<i64>;
+    /// Value at a zero-based index, or None past the end.
+    pub fn get(&self, index: u64) -> Option<i64>;
 }
 ```
 
 An `IntRange` is one arithmetic progression. `new` normalizes a
 descending range to ascending form and replaces an end the step does not
 reach with the last value reached (`new(1, 10, 4)` has `end()` 9). It
-errors on a zero step, a direction/step mismatch, an endpoint or step of
-`i64::MIN` (integer overflow error), or more than `MAX_RANGE_EXPR_LEN`
-values. Spans between values can exceed i64 (up to 2^64 - 2) and are
-computed exactly; see `range-expr.md` (Value Bounds).
+errors on a zero step, a direction/step mismatch, a step of `i64::MIN`
+(integer overflow error), or more than `MAX_RANGE_EXPR_LEN` values. An
+endpoint may be any `i64`. Spans between values can exceed i64 (up to
+2^64 - 1) and are computed exactly; see `range-expr.md` (Value Bounds).
 
 Fields are private so the construction invariants (`start <= end`,
-`step > 0`, `end` on the progression, no `i64::MIN`, at most
-`MAX_RANGE_EXPR_LEN` values) hold for every live value: read access is
+`step > 0`, `end` on the progression, at most `MAX_RANGE_EXPR_LEN`
+values) hold for every live value: read access is
 via `start()`/`end()`/`step()`, `Deserialize` re-validates through
 `new`, and `RangeExpr::from_ranges` re-normalizes its inputs the same
 way. `Display` writes one progression as `x`, `x,y`, `x-y`, or `x-y:s`.
@@ -1307,8 +1431,8 @@ Maximum chunk count:
 pub const range_expr::MAX_RANGE_EXPR_CHUNKS: usize = 50_000;
 
 /// Maximum number of values in a range expression: i64::MAX, so that
-/// len() and every index fit an int. Values may be any i64 except
-/// i64::MIN. Re-exported at the crate root.
+/// len() and every index fit an int. Values may be any i64.
+/// Re-exported at the crate root.
 pub const range_expr::MAX_RANGE_EXPR_LEN: u64 = i64::MAX as u64;
 ```
 
@@ -1316,7 +1440,7 @@ Construction + inspection:
 
 ```rust
 impl RangeExpr {
-    /// Any order, duplicates allowed. Errors on i64::MIN, or on more than
+    /// Any order, duplicates allowed. Errors on more than
     /// MAX_RANGE_EXPR_CHUNKS runs in the canonical form.
     pub fn from_values(values: Vec<i64>) -> Result<Self, ExpressionError>;
     /// Any order. Errors on no ranges, more than MAX_RANGE_EXPR_CHUNKS
@@ -1332,7 +1456,12 @@ impl RangeExpr {
     #[must_use]
     pub fn with_contiguous(self, contiguous: bool) -> Self;
 
-    pub fn len(&self) -> usize;
+    /// The exact number of values, at most MAX_RANGE_EXPR_LEN, so it also
+    /// converts to i64 exactly. A u64, not a usize, on every target: a
+    /// range is symbolic, and on a 32-bit target (wasm32) it can hold more
+    /// values than a usize can count, e.g. "1-5000000000". Convert with
+    /// `usize::try_from` only where values are materialized.
+    pub fn len(&self) -> u64;
     pub fn is_empty(&self) -> bool;
     pub fn contains(&self, value: i64) -> bool;
     pub fn get(&self, index: i64) -> Option<i64>;
@@ -1539,12 +1668,17 @@ pub enum ExpressionErrorKind {
     DivisionByZero { op: &'static str },
     FloatError { message: String },  // NaN / infinity produced
     IndexOutOfBounds { message: String },
-    /// Exceeded `memory_limit` (default `DEFAULT_MEMORY_LIMIT`).
+    /// Exceeded `memory_limit` (default `DEFAULT_MEMORY_LIMIT`). `used`
+    /// saturates at usize::MAX, which is over every limit (evaluator.md).
     MemoryLimitExceeded { used: usize, limit: usize },
     /// Exceeded `operation_limit` (default `DEFAULT_OPERATION_LIMIT`).
+    /// `count` saturates at usize::MAX, which is over every limit, and
+    /// the message then reads "at least" (evaluator.md).
     OperationLimitExceeded { count: usize, limit: usize },
     /// Exceeded `MAX_EXPRESSION_DEPTH`.
     ExpressionTooDeep { depth: usize, limit: usize },
+    /// Building an `ExprType` would pass `MAX_TYPE_DEPTH` (the limit).
+    TypeTooDeep { limit: usize },
     /// A Python syntax feature that's not in the OpenJD subset
     /// (lambdas, walrus, dict/set literals, chained `is`, etc.).
     UnsupportedSyntax { feature: String },
@@ -1582,6 +1716,7 @@ impl ExpressionError {
     pub fn kind(&self) -> &ExpressionErrorKind;
     pub fn message(&self) -> String;
     pub fn sub_errors(&self) -> &[ExpressionError];
+    #[must_use] pub fn is_independent_of_values(&self) -> bool;
     pub fn expr(&self) -> Option<&str>;
     pub fn col_offset(&self) -> Option<usize>;
     pub fn end_col_offset(&self) -> Option<usize>;
@@ -1605,6 +1740,19 @@ impl ExpressionError {
 impl std::fmt::Display for ExpressionError;   // multi-line caret-annotated form
 impl std::error::Error for ExpressionError;   // source() returns &kind
 ```
+
+`is_independent_of_values` is true for an undefined symbol, an unknown function or member,
+an exceeded memory or operation budget, and a type deeper than `MAX_TYPE_DEPTH`, directly or in a sub-error at any depth: the errors
+static type checking reports from a part of an expression that a run may skip (see
+[error-formatting.md](error-formatting.md#expressionerrorkind)).
+
+`with_node` takes a node from the `ruff_python_ast` crate that Astral
+publishes, pinned at `=0.0.23` (see [parser.md](parser.md)). A caller that
+passes a node must depend on that same crate and version, so every bump of the
+ruff pin is a breaking change for `with_node` callers and is released as one
+(0.0.21 to 0.0.22 gives a caller still on 0.0.21 an E0308 "mismatched types"
+error). Nodes from the similarly named `rustpython-ruff_python_ast` crate are
+a different type and do not type-check.
 
 ## Function Implementations (`functions::*`)
 
@@ -1645,9 +1793,12 @@ pub fn functions::path::make_apply_path_mapping_fn(
     + Send + Sync + 'static;
 
 /// Register host-context signatures with stub implementations that
-/// return `Unresolved(T)`. Used at template-validation time when real
-/// host state is not yet available but signatures must be known for
-/// type checking.
+/// return `Unresolved(T)`, and make every `path` overload and
+/// `with_number(string, int)` return `unresolved[T]` too, since the
+/// worker's path format isn't known either. Used at template-validation
+/// time when real host state is not yet available but signatures must be
+/// known for type checking. Call it on a library that already holds the
+/// default functions.
 pub fn default_library::register_unresolved_host_context_functions(
     lib: &mut FunctionLibrary,
 );
@@ -1680,8 +1831,8 @@ pub use range_expr::{RangeExpr, RangeExprError, MAX_RANGE_EXPR_CHUNKS, MAX_RANGE
 pub use symbol_table::{
     SerializedSymbolTable, SymbolTable, SymbolTableError, MAX_SYMBOL_TABLE_ENTRIES,
 };
-pub use types::{ExprType, TypeCode};
-pub use value::ExprValue;
+pub use types::{ExprType, TypeCode, TypeFitError, MAX_TYPE_DEPTH};
+pub use value::{ExprValue, ValueFitError};
 ```
 
 Types accessible only via their module paths:
@@ -1718,7 +1869,8 @@ merely recommendations:
    `ceil(len / 256)` ops. `OperationLimitExceeded` surfaces at the
    first op that crosses the limit.
 4. **Deterministic evaluation** — no mutable globals in the dispatch
-   path; regex caches are local to each `Evaluator` instance.
+   path; regex caches are local to each `Evaluator` instance, bounded to
+   32 entries, and charged to the memory budget.
 5. **No user-defined functions** — `FunctionLibrary::register` exists
    but is a *host-side* API for building custom libraries; the language
    itself has no function-definition syntax. The OpenJD subset of
@@ -1781,6 +1933,7 @@ minor-version change; lowering them is a breaking change):
 - `MAX_EXPRESSION_DEPTH`, `MAX_PARSE_INPUT_LEN`,
   `MAX_FORMAT_STRING_LEN`, `MAX_FORMAT_STRING_SEGMENTS`,
   `MAX_STATIC_RESOLVED_VALUE_LEN`,
-  `MAX_RANGE_EXPR_CHUNKS`, `MAX_SYMBOL_TABLE_ENTRIES`: defensive caps.
+  `MAX_RANGE_EXPR_CHUNKS`, `MAX_SYMBOL_TABLE_ENTRIES`, `MAX_TYPE_DEPTH`:
+  defensive caps.
   Values may rise to accommodate new legitimate use cases; values will
   not drop without a breaking-change bump.

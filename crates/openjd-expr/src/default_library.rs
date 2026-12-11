@@ -14,7 +14,8 @@ use crate::profile::{ExprProfile, ExprRevision, HostContext, HostKind, ProfileKe
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-pub(crate) static DEFAULT_LIBRARY: LazyLock<FunctionLibrary> = LazyLock::new(build_default_library);
+pub(crate) static DEFAULT_LIBRARY: LazyLock<Arc<FunctionLibrary>> =
+    LazyLock::new(|| Arc::new(build_default_library()));
 
 /// Cache of per-profile libraries, keyed by the rules-independent portion
 /// of an [`ExprProfile`].
@@ -41,12 +42,18 @@ static PROFILE_CACHE: LazyLock<Mutex<HashMap<ProfileKey, Arc<FunctionLibrary>>>>
 /// `ExprRevision` variant *or* a new `ExprExtension` variant produces
 /// a compile error here, forcing an explicit decision about how the
 /// new variant affects the library.
-fn build_library_skeleton(profile: &ExprProfile) -> FunctionLibrary {
+///
+/// The skeleton is shared, not copied: the no-host bucket of a revision with
+/// no extensions holds the same `Arc` as [`DEFAULT_LIBRARY`] and the host
+/// buckets are derived from it, so a process parses the built-in signatures
+/// once. An extension that adds
+/// functions would copy it first (`Arc::make_mut`).
+fn build_library_skeleton(profile: &ExprProfile) -> Arc<FunctionLibrary> {
     let lib = match profile.revision() {
         ExprRevision::V2026_02 => {
             // Base library for 2026-02. Future revisions can diverge
             // here.
-            build_default_library()
+            Arc::clone(&DEFAULT_LIBRARY)
         } // Intentionally no wildcard: this match lives in the same
           // crate as `ExprRevision`, so adding a new revision variant
           // will produce a compile error here.
@@ -112,11 +119,14 @@ impl FunctionLibrary {
                 // registrations. For the Unresolved bucket we then
                 // register the stub inline; for WithRules we defer to
                 // the caller below.
-                let mut skeleton = build_library_skeleton(profile);
+                let skeleton = build_library_skeleton(profile);
                 if matches!(key.host_kind, HostKind::Unresolved) {
-                    register_unresolved_host_context_functions(&mut skeleton);
+                    let mut lib = (*skeleton).clone();
+                    register_unresolved_host_context_functions(&mut lib);
+                    Arc::new(lib)
+                } else {
+                    skeleton
                 }
-                Arc::new(skeleton)
             }))
         };
 
@@ -136,12 +146,12 @@ impl FunctionLibrary {
                 Arc::clone(
                     cache
                         .entry(base_key)
-                        .or_insert_with(|| Arc::new(build_library_skeleton(profile))),
+                        .or_insert_with(|| build_library_skeleton(profile)),
                 )
             };
             // Clone the base library and register host context on the clone.
-            // The clone is cheap — `FunctionLibrary` holds `Arc<dyn Fn>`
-            // entries in its `HashMap`.
+            // The clone is cheap: `FunctionLibrary` holds each overload list
+            // behind an `Arc`.
             let mut derived = (*base).clone();
             register_host_context_functions(&mut derived, Arc::clone(mapper));
             return Arc::new(derived);
@@ -629,6 +639,15 @@ fn path_ops() -> FunctionLibrary {
         crate::functions::misc::path_fn,
     )
     .expect("bad builtin signature");
+    // The empty list of parts is `path('.')`, as `PurePosixPath()` is
+    // (§2.3). Dispatch does not coerce `list[nulltype]` to `list[string]`,
+    // so without this overload `path([])` matches no signature.
+    lib.register_sig(
+        "path",
+        "(list[nulltype]) -> path",
+        crate::functions::misc::path_fn,
+    )
+    .expect("bad builtin signature");
     lib.register_sig("__truediv__", "(path, string) -> path", path_div)
         .expect("bad builtin signature");
     lib.register_sig("__truediv__", "(path, path) -> path", path_div)
@@ -798,10 +817,22 @@ pub fn register_host_context_functions(
     .expect("bad builtin signature");
 }
 
-#[allow(
-    missing_docs,
-    reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
-)]
+/// Prepare `lib` for checking host-context expressions before the host is
+/// known (the [`HostContext::Unresolved`] library).
+///
+/// - Registers `apply_path_mapping` with a stub that returns
+///   `unresolved[path]`, since the path mapping rules are not known.
+/// - Makes every overload of `path`, and `with_number` on a `string`,
+///   return `unresolved[T]` even for concrete arguments. These are the
+///   functions that read a literal string as a filesystem path, and how
+///   they split it depends on the worker's path format (`C:\a\b` is one
+///   component in POSIX and three in Windows), which is not known either.
+///   Folding them in one format would reject expressions that run on a
+///   worker using the other.
+///
+/// Their signatures are unchanged, so type errors are still reported.
+/// Call this on a library that already holds the default functions; a
+/// function `lib` doesn't have is not added.
 pub fn register_unresolved_host_context_functions(lib: &mut FunctionLibrary) {
     fn unresolved_apply_path_mapping(
         _ctx: &mut dyn crate::function_library::EvalContext,
@@ -815,6 +846,10 @@ pub fn register_unresolved_host_context_functions(lib: &mut FunctionLibrary) {
         unresolved_apply_path_mapping,
     )
     .expect("bad builtin signature");
+    lib.make_unresolved("path", |_| true);
+    lib.make_unresolved("with_number", |sig| {
+        sig.sig_params().first() == Some(&crate::ExprType::STRING)
+    });
 }
 
 fn misc() -> FunctionLibrary {
@@ -859,6 +894,67 @@ mod tests {
     use super::*;
     use crate::types::ExprType;
 
+    /// `MAX_TYPE_DEPTH`'s documentation says the library's signatures
+    /// are at most 4 deep, far below the limit.
+    #[test]
+    fn signatures_are_at_most_4_deep() {
+        let mut lib = (**DEFAULT_LIBRARY).clone();
+        register_unresolved_host_context_functions(&mut lib);
+        let deepest = lib
+            .function_names()
+            .flat_map(|name| lib.get_signatures(name))
+            .map(|e| e.signature.depth())
+            .max()
+            .unwrap();
+        assert_eq!(deepest, 4);
+    }
+
+    #[test]
+    fn every_concrete_list_parameter_has_an_empty_list_overload() {
+        // Dispatch does not apply the `list[nulltype]` -> `list[T]`
+        // coercion (2026-02 Expression Language §1.2.3) to arguments, so a
+        // function taking a concrete `list[X]` needs an overload with
+        // `list[nulltype]` in that position, and the other parameters the
+        // same, or `f([])` and a comprehension that keeps nothing match no
+        // signature.
+        let lib = FunctionLibrary::for_profile(
+            &crate::ExprProfile::latest().with_host_context(crate::HostContext::Unresolved),
+        );
+        let empty = ExprType::list(ExprType::NULLTYPE).unwrap();
+        let mut missing = Vec::new();
+        for name in lib.function_names() {
+            let sigs = lib.get_signatures(name);
+            for e in sigs {
+                let params = e.signature.sig_params();
+                for (i, p) in params.iter().enumerate() {
+                    if !p.is_list() || !p.is_concrete() || *p == empty {
+                        continue;
+                    }
+                    let covered = sigs.iter().any(|o| {
+                        let op = o.signature.sig_params();
+                        op.len() == params.len()
+                            && op.iter().zip(params).enumerate().all(|(j, (a, b))| {
+                                if j == i {
+                                    *a == empty
+                                } else {
+                                    a == b
+                                }
+                            })
+                    });
+                    if !covered {
+                        missing.push(format!("{name}{}", e.signature));
+                    }
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(
+            missing.is_empty(),
+            "no list[nulltype] overload: {missing:#?}"
+        );
+    }
+
     #[test]
     fn default_library_has_all_categories() {
         let lib = &*DEFAULT_LIBRARY;
@@ -882,19 +978,23 @@ mod tests {
         let lib = &*DEFAULT_LIBRARY;
         let tp = |s: &str| ExprType::parse(s).unwrap();
         assert_eq!(
-            lib.derive_return_type("sum", &[tp("list[int | float | nulltype]")]),
+            lib.derive_return_type("sum", &[tp("list[int | float | nulltype]")])
+                .unwrap(),
             Some(tp("float | int"))
         );
         assert_eq!(
-            lib.derive_return_type("__getitem__", &[tp("list[int | nulltype]"), ExprType::INT]),
+            lib.derive_return_type("__getitem__", &[tp("list[int | nulltype]"), ExprType::INT])
+                .unwrap(),
             Some(ExprType::INT)
         );
         assert_eq!(
-            lib.derive_return_type("__getitem__", &[tp("list[nulltype]"), ExprType::INT]),
+            lib.derive_return_type("__getitem__", &[tp("list[nulltype]"), ExprType::INT])
+                .unwrap(),
             Some(ExprType::NORETURN)
         );
         assert_eq!(
-            lib.derive_return_type("upper", &[tp("list[int | nulltype]")]),
+            lib.derive_return_type("upper", &[tp("list[int | nulltype]")])
+                .unwrap(),
             None
         );
         // A top-level union of list types has the same forms as the list
@@ -904,14 +1004,16 @@ mod tests {
             lib.derive_return_type(
                 "__getitem__",
                 &[tp("list[int] | list[string]"), ExprType::INT]
-            ),
+            )
+            .unwrap(),
             Some(tp("int | string"))
         );
         assert_eq!(
             lib.derive_return_type(
                 "__contains__",
                 &[tp("list[int] | list[string]"), ExprType::STRING]
-            ),
+            )
+            .unwrap(),
             Some(ExprType::BOOL)
         );
         // A concatenation is refined for the operands as a whole: the
@@ -921,27 +1023,32 @@ mod tests {
             lib.derive_return_type(
                 "__add__",
                 &[tp("list[int]"), tp("list[string] | list[nulltype]")]
-            ),
+            )
+            .unwrap(),
             Some(tp("list[int]"))
         );
         // An operand whose element type holds a type variable, at any
         // depth, has elements of unknown type: `list[any]`.
         assert_eq!(
-            lib.derive_return_type("__add__", &[tp("list[T1]"), tp("list[T1]")]),
+            lib.derive_return_type("__add__", &[tp("list[T1]"), tp("list[T1]")])
+                .unwrap(),
             Some(tp("list[any]"))
         );
         assert_eq!(
-            lib.derive_return_type("__add__", &[tp("list[int]"), tp("list[list[T1]]")]),
+            lib.derive_return_type("__add__", &[tp("list[int]"), tp("list[list[T1]]")])
+                .unwrap(),
             Some(tp("list[any]"))
         );
         // An argument's type variable is typed as `any`, so `flatten`'s own
         // `T1` does not capture it, as in `call`.
         assert_eq!(
-            lib.derive_return_type("flatten", &[tp("list[T1]")]),
+            lib.derive_return_type("flatten", &[tp("list[T1]")])
+                .unwrap(),
             Some(tp("list[T1]"))
         );
         assert_eq!(
-            lib.derive_return_type("__getitem__", &[tp("list[T3]"), ExprType::INT]),
+            lib.derive_return_type("__getitem__", &[tp("list[T3]"), ExprType::INT])
+                .unwrap(),
             Some(ExprType::ANY)
         );
     }
@@ -950,7 +1057,8 @@ mod tests {
     fn derive_return_type_add_int() {
         let lib = &*DEFAULT_LIBRARY;
         assert_eq!(
-            lib.derive_return_type("__add__", &[ExprType::INT, ExprType::INT]),
+            lib.derive_return_type("__add__", &[ExprType::INT, ExprType::INT])
+                .unwrap(),
             Some(ExprType::INT)
         );
     }
@@ -959,7 +1067,8 @@ mod tests {
     fn derive_return_type_add_float_coercion() {
         let lib = &*DEFAULT_LIBRARY;
         assert_eq!(
-            lib.derive_return_type("__add__", &[ExprType::INT, ExprType::FLOAT]),
+            lib.derive_return_type("__add__", &[ExprType::INT, ExprType::FLOAT])
+                .unwrap(),
             Some(ExprType::FLOAT)
         );
     }
@@ -970,8 +1079,9 @@ mod tests {
         assert_eq!(
             lib.derive_return_type(
                 "__getitem__",
-                &[ExprType::list(ExprType::STRING), ExprType::INT]
-            ),
+                &[ExprType::list(ExprType::STRING).unwrap(), ExprType::INT]
+            )
+            .unwrap(),
             Some(ExprType::STRING)
         );
     }
@@ -980,8 +1090,9 @@ mod tests {
     fn derive_return_type_sorted_generic() {
         let lib = &*DEFAULT_LIBRARY;
         assert_eq!(
-            lib.derive_return_type("sorted", &[ExprType::list(ExprType::INT)]),
-            Some(ExprType::list(ExprType::INT))
+            lib.derive_return_type("sorted", &[ExprType::list(ExprType::INT).unwrap()])
+                .unwrap(),
+            Some(ExprType::list(ExprType::INT).unwrap())
         );
     }
 
@@ -989,19 +1100,23 @@ mod tests {
     fn derive_return_type_comparison_operators() {
         let lib = &*DEFAULT_LIBRARY;
         assert_eq!(
-            lib.derive_return_type("__eq__", &[ExprType::INT, ExprType::INT]),
+            lib.derive_return_type("__eq__", &[ExprType::INT, ExprType::INT])
+                .unwrap(),
             Some(ExprType::BOOL)
         );
         assert_eq!(
-            lib.derive_return_type("__ne__", &[ExprType::STRING, ExprType::STRING]),
+            lib.derive_return_type("__ne__", &[ExprType::STRING, ExprType::STRING])
+                .unwrap(),
             Some(ExprType::BOOL)
         );
         assert_eq!(
-            lib.derive_return_type("__lt__", &[ExprType::INT, ExprType::FLOAT]),
+            lib.derive_return_type("__lt__", &[ExprType::INT, ExprType::FLOAT])
+                .unwrap(),
             Some(ExprType::BOOL)
         );
         assert_eq!(
-            lib.derive_return_type("__ge__", &[ExprType::FLOAT, ExprType::INT]),
+            lib.derive_return_type("__ge__", &[ExprType::FLOAT, ExprType::INT])
+                .unwrap(),
             Some(ExprType::BOOL)
         );
     }
@@ -1012,19 +1127,22 @@ mod tests {
         assert_eq!(
             lib.derive_return_type(
                 "__contains__",
-                &[ExprType::list(ExprType::INT), ExprType::INT]
-            ),
+                &[ExprType::list(ExprType::INT).unwrap(), ExprType::INT]
+            )
+            .unwrap(),
             Some(ExprType::BOOL)
         );
         assert_eq!(
-            lib.derive_return_type("__contains__", &[ExprType::STRING, ExprType::STRING]),
+            lib.derive_return_type("__contains__", &[ExprType::STRING, ExprType::STRING])
+                .unwrap(),
             Some(ExprType::BOOL)
         );
         assert_eq!(
             lib.derive_return_type(
                 "__not_contains__",
-                &[ExprType::list(ExprType::STRING), ExprType::STRING]
-            ),
+                &[ExprType::list(ExprType::STRING).unwrap(), ExprType::STRING]
+            )
+            .unwrap(),
             Some(ExprType::BOOL)
         );
     }
@@ -1036,13 +1154,14 @@ mod tests {
             lib.derive_return_type(
                 "__getitem__",
                 &[
-                    ExprType::list(ExprType::INT),
+                    ExprType::list(ExprType::INT).unwrap(),
                     ExprType::NULLTYPE,
                     ExprType::INT,
                     ExprType::NULLTYPE
                 ]
-            ),
-            Some(ExprType::list(ExprType::INT))
+            )
+            .unwrap(),
+            Some(ExprType::list(ExprType::INT).unwrap())
         );
         assert_eq!(
             lib.derive_return_type(
@@ -1053,7 +1172,8 @@ mod tests {
                     ExprType::NULLTYPE,
                     ExprType::NULLTYPE
                 ]
-            ),
+            )
+            .unwrap(),
             Some(ExprType::STRING)
         );
     }
@@ -1062,18 +1182,18 @@ mod tests {
     fn get_property_type_path() {
         let lib = &*DEFAULT_LIBRARY;
         assert_eq!(
-            lib.get_property_type(&ExprType::PATH, "name"),
+            lib.get_property_type(&ExprType::PATH, "name").unwrap(),
             Some(ExprType::STRING)
         );
         assert_eq!(
-            lib.get_property_type(&ExprType::PATH, "parent"),
+            lib.get_property_type(&ExprType::PATH, "parent").unwrap(),
             Some(ExprType::PATH)
         );
         assert_eq!(
-            lib.get_property_type(&ExprType::PATH, "suffixes"),
-            Some(ExprType::list(ExprType::STRING))
+            lib.get_property_type(&ExprType::PATH, "suffixes").unwrap(),
+            Some(ExprType::list(ExprType::STRING).unwrap())
         );
-        assert_eq!(lib.get_property_type(&ExprType::INT, "name"), None);
+        assert_eq!(lib.get_property_type(&ExprType::INT, "name").unwrap(), None);
     }
 
     #[test]

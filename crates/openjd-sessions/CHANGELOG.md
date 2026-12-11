@@ -5,6 +5,92 @@ All notable changes to this crate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-sessions-v0.12.0...openjd-sessions-v0.12.1) - 2026-12-02
+
+### Bug fixes
+
+- List Job.parameters in definition order, and refuse PATH parameter values that are not paths ([#639](https://github.com/OpenJobDescription/openjd-rs/pull/639)) ([#639](https://github.com/OpenJobDescription/openjd-rs/pull/639))
+
+- Type Task.Param and Task.RawParam from one mapping ([#638](https://github.com/OpenJobDescription/openjd-rs/pull/638)) ([#638](https://github.com/OpenJobDescription/openjd-rs/pull/638))
+
+
+## [0.12.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-sessions-v0.11.1...openjd-sessions-v0.12.0) - 2026-12-01
+
+### Bug fixes
+
+- Resolve an environment against its own resolved_symtab ([#632](https://github.com/OpenJobDescription/openjd-rs/pull/632)) ([#632](https://github.com/OpenJobDescription/openjd-rs/pull/632))
+
+- Fail closed when the session group cannot be set on a path ([#603](https://github.com/OpenJobDescription/openjd-rs/pull/603)) ([#603](https://github.com/OpenJobDescription/openjd-rs/pull/603))
+
+- [**breaking**] Bound ExprType nesting depth with fallible constructors ([#578](https://github.com/OpenJobDescription/openjd-rs/pull/578)) ([#578](https://github.com/OpenJobDescription/openjd-rs/pull/578))
+
+- Deliver cross-user cancels without a dup of the cancel pipe ([#575](https://github.com/OpenJobDescription/openjd-rs/pull/575)) ([#575](https://github.com/OpenJobDescription/openjd-rs/pull/575))
+
+
+### Documentation
+
+- Add quality criterion Q10, comments and specs describe the current code ([#577](https://github.com/OpenJobDescription/openjd-rs/pull/577)) ([#577](https://github.com/OpenJobDescription/openjd-rs/pull/577))
+
+
+## [0.11.1](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-sessions-v0.11.0...openjd-sessions-v0.11.1) - 2026-11-19
+
+### Bug fixes
+
+- Honour an external cancel_token on cross-user sessions ([#563](https://github.com/OpenJobDescription/openjd-rs/pull/563)) ([#563](https://github.com/OpenJobDescription/openjd-rs/pull/563))
+
+
+## [0.11.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-sessions-v0.10.0...openjd-sessions-v0.11.0) - 2026-11-17
+
+### Bug fixes
+
+- Validate the cross-user helper's Windows tree kill against PID reuse ([#541](https://github.com/OpenJobDescription/openjd-rs/pull/541)) ([#541](https://github.com/OpenJobDescription/openjd-rs/pull/541))
+
+
+### Miscellaneous
+
+- [**breaking**] Bump the ruff crates together to 0.0.22 and update dependencies ([#556](https://github.com/OpenJobDescription/openjd-rs/pull/556)) ([#556](https://github.com/OpenJobDescription/openjd-rs/pull/556))
+
+
+## [0.10.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-sessions-v0.9.0...openjd-sessions-v0.10.0) - 2026-11-14
+
+### Bug fixes
+
+- Run onExit with the enter-time table when the exit-time one fails ([#536](https://github.com/OpenJobDescription/openjd-rs/pull/536)) ([#536](https://github.com/OpenJobDescription/openjd-rs/pull/536))
+
+- [**breaking**] Fail the action when a session call fails before it starts ([#532](https://github.com/OpenJobDescription/openjd-rs/pull/532)) ([#532](https://github.com/OpenJobDescription/openjd-rs/pull/532))
+
+- Ignore white space around numeric strings everywhere they are parsed ([#530](https://github.com/OpenJobDescription/openjd-rs/pull/530)) ([#530](https://github.com/OpenJobDescription/openjd-rs/pull/530))
+
+- [**breaking**] Keep a session ending-only after a failed action, and add clear_ending_only()  ([#524](https://github.com/OpenJobDescription/openjd-rs/pull/524)) ([#524](https://github.com/OpenJobDescription/openjd-rs/pull/524))
+
+- Retry TempDir cleanup on Windows and log cleanup failures ([#485](https://github.com/OpenJobDescription/openjd-rs/pull/485)) ([#485](https://github.com/OpenJobDescription/openjd-rs/pull/485))
+
+- Stop rebuilding openjd-sessions on every cargo invocation ([#529](https://github.com/OpenJobDescription/openjd-rs/pull/529)) ([#529](https://github.com/OpenJobDescription/openjd-rs/pull/529))
+
+
+### Testing
+
+- Property-oracle fuzzing for every library crate ([#442](https://github.com/OpenJobDescription/openjd-rs/pull/442)) ([#442](https://github.com/OpenJobDescription/openjd-rs/pull/442))
+
+- Find the helper binary through CARGO_BIN_EXE_openjd_helper ([#537](https://github.com/OpenJobDescription/openjd-rs/pull/537)) ([#537](https://github.com/OpenJobDescription/openjd-rs/pull/537))
+
+- Report helper EOF in the Windows cross-user tests ([#526](https://github.com/OpenJobDescription/openjd-rs/pull/526)) ([#526](https://github.com/OpenJobDescription/openjd-rs/pull/526))
+
+
+## [0.9.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-sessions-v0.8.2...openjd-sessions-v0.9.0) - 2026-11-09
+
+### Bug fixes
+
+- [**breaking**] Bugs found by the fuzz harness ([#515](https://github.com/OpenJobDescription/openjd-rs/pull/515)) ([#515](https://github.com/OpenJobDescription/openjd-rs/pull/515))
+
+- No doubled separator after a path mapping destination; map every LIST[PATH] value ([#483](https://github.com/OpenJobDescription/openjd-rs/pull/483)) ([#483](https://github.com/OpenJobDescription/openjd-rs/pull/483))
+
+
+### Features
+
+- [**breaking**] Apply path mapping rules with a trie ([#472](https://github.com/OpenJobDescription/openjd-rs/pull/472)) ([#472](https://github.com/OpenJobDescription/openjd-rs/pull/472))
+
+
 ## [0.8.2](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-sessions-v0.8.1...openjd-sessions-v0.8.2) - 2026-10-28
 
 ### CI

@@ -13,8 +13,16 @@ use std::sync::LazyLock;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Identifier(pub String);
 
-static IDENTIFIER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
+/// Whether `s` is an `<Identifier>` (Template Schemas §7.1),
+/// `[A-Za-z_][A-Za-z0-9_]*`: an ASCII letter or `_`, then ASCII letters,
+/// digits, or `_`, of any length.
+pub(crate) fn is_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
 impl Identifier {
     #[allow(
@@ -28,7 +36,7 @@ impl Identifier {
                 s.len()
             )));
         }
-        if !IDENTIFIER_RE.is_match(s) {
+        if !is_identifier(s) {
             return Err(ModelError::DecodeValidation(format!(
                 "Identifier '{s}' does not match pattern [A-Za-z_][A-Za-z0-9_]*"
             )));
@@ -64,16 +72,26 @@ impl std::fmt::Display for Identifier {
     }
 }
 
-/// §7.2 Description: any unicode except Cc category, length 0..=2048
+/// §7.2 Description: any unicode except Cc category, length 1..=2048
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Description(pub String);
 
 impl Description {
-    #[allow(
-        missing_docs,
-        reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
-    )]
+    /// Checks `s` against §7.2 and wraps it. Deserializing a `Description`
+    /// calls this, so every `<Description>` field of a template is checked
+    /// as it is decoded.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError::DecodeValidation`] when `s` is empty, is longer than
+    /// 2048 characters, or contains a Cc control character other than
+    /// newline, carriage return, and horizontal tab.
     pub fn new(s: &str) -> Result<Self, ModelError> {
+        if s.is_empty() {
+            return Err(ModelError::DecodeValidation(
+                "Description should have at least 1 character".into(),
+            ));
+        }
         if s.chars().count() > 2048 {
             return Err(ModelError::DecodeValidation(
                 "Description exceeds 2048 characters".into(),
@@ -152,9 +170,9 @@ mod tests {
     //!
     //! Gold standard: failure tests assert the full error message including path.
 
-    use super::{Description, ExtensionName, Identifier};
-    use crate::decode_job_template;
+    use super::{is_identifier, Description, ExtensionName, Identifier};
     use crate::CallerLimits;
+    use crate::{decode_environment_template, decode_job_template};
 
     fn yaml_val(s: &str) -> serde_json::Value {
         serde_saphyr::from_str(s).unwrap()
@@ -197,6 +215,18 @@ mod tests {
     // ══════════════════════════════════════════════════════════════
     // Identifier — unit-level tests via Identifier::new()
     // ══════════════════════════════════════════════════════════════
+
+    #[test]
+    fn identifier_pattern() {
+        assert!(is_identifier("Packages"));
+        assert!(is_identifier("_x9"));
+        assert!(!is_identifier(""));
+        assert!(!is_identifier("9x"));
+        assert!(!is_identifier("a-b"));
+        assert!(!is_identifier("ü"));
+        assert!(!is_identifier("aü"));
+        assert!(!is_identifier("a٣"));
+    }
 
     #[test]
     fn identifier_valid_simple() {
@@ -370,8 +400,12 @@ mod tests {
     }
 
     #[test]
-    fn description_empty_ok() {
-        Description::new("").unwrap();
+    fn description_empty() {
+        let err = Description::new("").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Validation error: Description should have at least 1 character"
+        );
     }
 
     #[test]
@@ -389,40 +423,55 @@ mod tests {
     #[test]
     fn description_too_long() {
         let err = Description::new(&"a".repeat(2049)).unwrap_err();
-        assert!(
-            err.to_string().contains("exceeds 2048 characters"),
-            "Got: {err}"
+        assert_eq!(
+            err.to_string(),
+            "Validation error: Description exceeds 2048 characters"
         );
     }
 
     #[test]
     fn description_control_char_null() {
         let err = Description::new("\u{0000}").unwrap_err();
-        assert!(err.to_string().contains("control characters"), "Got: {err}");
+        assert_eq!(
+            err.to_string(),
+            "Validation error: Description contains control characters"
+        );
     }
 
     #[test]
     fn description_control_char_1f() {
         let err = Description::new("\u{001f}").unwrap_err();
-        assert!(err.to_string().contains("control characters"), "Got: {err}");
+        assert_eq!(
+            err.to_string(),
+            "Validation error: Description contains control characters"
+        );
     }
 
     #[test]
     fn description_control_char_del() {
         let err = Description::new("\u{007f}").unwrap_err();
-        assert!(err.to_string().contains("control characters"), "Got: {err}");
+        assert_eq!(
+            err.to_string(),
+            "Validation error: Description contains control characters"
+        );
     }
 
     #[test]
     fn description_control_char_9f() {
         let err = Description::new("\u{009f}").unwrap_err();
-        assert!(err.to_string().contains("control characters"), "Got: {err}");
+        assert_eq!(
+            err.to_string(),
+            "Validation error: Description contains control characters"
+        );
     }
 
     #[test]
     fn description_disallowed_after_newline() {
         let err = Description::new("a\n\u{0000}").unwrap_err();
-        assert!(err.to_string().contains("control characters"), "Got: {err}");
+        assert_eq!(
+            err.to_string(),
+            "Validation error: Description contains control characters"
+        );
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -696,6 +745,188 @@ mod tests {
         );
     }
 
+    /// The full error for a `<Description>` at `path` that fails
+    /// `Description::new` with `message`, in a template of
+    /// `specification_version`. A `Description` is checked as it is
+    /// deserialized, so the path is the decode error's location: the
+    /// `description` field, or the whole parameter definition, which a
+    /// custom deserializer reads whole.
+    fn description_error(specification_version: &str, path: &str, message: &str) -> String {
+        format!(
+            "Validation error: '{specification_version}' failed checks: {path}: Validation error: {message}"
+        )
+    }
+
+    /// The full error for an empty `<Description>` at `path` in a template of
+    /// `specification_version`.
+    fn empty_description_message(specification_version: &str, path: &str) -> String {
+        description_error(
+            specification_version,
+            path,
+            "Description should have at least 1 character",
+        )
+    }
+
+    /// Decoding the job template `s` fails with exactly the error for a job
+    /// `description` that fails with `message`.
+    fn check_description_err(s: &str, message: &str) {
+        let err = decode_job_template(yaml_val(s), None, &CallerLimits::default())
+            .expect_err(&format!("Expected error for: {s}"));
+        assert_eq!(
+            err.to_string(),
+            description_error("jobtemplate-2023-09", "description", message)
+        );
+    }
+
+    /// Every job parameter type.
+    const PARAMETER_TYPES: &[&str] = &[
+        "STRING",
+        "PATH",
+        "INT",
+        "FLOAT",
+        "BOOL",
+        "RANGE_EXPR",
+        "LIST[STRING]",
+        "LIST[PATH]",
+        "LIST[INT]",
+        "LIST[FLOAT]",
+        "LIST[BOOL]",
+        "LIST[LIST[INT]]",
+    ];
+
+    /// An empty description is refused in every job template field that is
+    /// a `<Description>`: the job, a step, a job environment, a step
+    /// environment, and a parameter definition of each type.
+    #[test]
+    fn description_empty_in_every_job_template_field() {
+        let step = r#"{name: S, script: {actions: {onRun: {command: x}}}}"#;
+        let mut cases = vec![
+            (
+                "job",
+                "description",
+                format!(
+                    "{{specificationVersion: jobtemplate-2023-09, name: T, description: '', \
+                     steps: [{step}]}}"
+                ),
+            ),
+            (
+                "step",
+                "steps[0] -> description",
+                "{specificationVersion: jobtemplate-2023-09, name: T, \
+                 steps: [{name: S, description: '', script: {actions: {onRun: {command: x}}}}]}"
+                    .to_string(),
+            ),
+            (
+                "job environment",
+                "jobEnvironments[0] -> description",
+                format!(
+                    "{{specificationVersion: jobtemplate-2023-09, name: T, \
+                     jobEnvironments: [{{name: E, description: '', variables: {{A: b}}}}], \
+                     steps: [{step}]}}"
+                ),
+            ),
+            (
+                "step environment",
+                "steps[0] -> stepEnvironments[0] -> description",
+                "{specificationVersion: jobtemplate-2023-09, name: T, steps: [{name: S, \
+                 stepEnvironments: [{name: E, description: '', variables: {A: b}}], \
+                 script: {actions: {onRun: {command: x}}}}]}"
+                    .to_string(),
+            ),
+        ];
+        for param_type in PARAMETER_TYPES {
+            cases.push((
+                param_type,
+                "parameterDefinitions[0]",
+                format!(
+                    "{{specificationVersion: jobtemplate-2023-09, extensions: [EXPR], name: T, \
+                     parameterDefinitions: [{{name: P, type: '{param_type}', description: ''}}], \
+                     steps: [{step}]}}"
+                ),
+            ));
+        }
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(field, path, yaml)| {
+                let result =
+                    decode_job_template(yaml_val(yaml), Some(&["EXPR"]), &CallerLimits::default());
+                match result {
+                    Err(e)
+                        if e.to_string()
+                            == empty_description_message("jobtemplate-2023-09", path) =>
+                    {
+                        None
+                    }
+                    Err(e) => Some(format!("{field}: {e}")),
+                    Ok(_) => Some(format!("{field}: accepted")),
+                }
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// An empty description is refused in an environment template's
+    /// environment and in its parameter definitions.
+    #[test]
+    fn description_empty_in_an_environment_template() {
+        let env = r#"{name: E, variables: {A: b}}"#;
+        let cases = [
+            (
+                "environment",
+                "environment -> description",
+                "{specificationVersion: environment-2023-09, \
+                 environment: {name: E, description: '', variables: {A: b}}}"
+                    .to_string(),
+            ),
+            (
+                "parameter",
+                "parameterDefinitions[0]",
+                format!(
+                    "{{specificationVersion: environment-2023-09, \
+                     parameterDefinitions: [{{name: P, type: INT, description: ''}}], \
+                     environment: {env}}}"
+                ),
+            ),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(field, path, yaml)| {
+                let result =
+                    decode_environment_template(yaml_val(yaml), None, &CallerLimits::default());
+                match result {
+                    Err(e)
+                        if e.to_string()
+                            == empty_description_message("environment-2023-09", path) =>
+                    {
+                        None
+                    }
+                    Err(e) => Some(format!("{field}: {e}")),
+                    Ok(_) => Some(format!("{field}: accepted")),
+                }
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A description of one character is accepted, white space included.
+    #[test]
+    fn description_one_character_in_template_ok() {
+        for description in ["A", " ", "\t", "\n", "一"] {
+            let template = serde_json::json!({
+                "specificationVersion": "jobtemplate-2023-09",
+                "name": "T",
+                "description": description,
+                "steps": [{
+                    "name": "S",
+                    "description": description,
+                    "script": {"actions": {"onRun": {"command": "x"}}}
+                }]
+            });
+            decode_job_template(template, None, &CallerLimits::default())
+                .unwrap_or_else(|e| panic!("{description:?}: {e}"));
+        }
+    }
+
     #[test]
     fn description_too_long_in_template() {
         let desc = "a".repeat(2049);
@@ -707,58 +938,58 @@ mod tests {
             "steps": [{{"name": "S", "script": {{"actions": {{"onRun": {{"command": "foo"}}}}}}}}]
         }}"#
         );
-        check_serde_err(&tmpl, &["Description exceeds 2048 characters"]);
+        check_description_err(&tmpl, "Description exceeds 2048 characters");
     }
 
     #[test]
     fn description_control_char_null_in_template() {
-        check_serde_err(
+        check_description_err(
             r#"{
             "specificationVersion": "jobtemplate-2023-09",
             "name": "Job",
             "description": "\u0000",
             "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "foo"}}}}]
         }"#,
-            &["Description contains control characters"],
+            "Description contains control characters",
         );
     }
 
     #[test]
     fn description_control_char_1f_in_template() {
-        check_serde_err(
+        check_description_err(
             r#"{
             "specificationVersion": "jobtemplate-2023-09",
             "name": "Job",
             "description": "\u001f",
             "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "foo"}}}}]
         }"#,
-            &["Description contains control characters"],
+            "Description contains control characters",
         );
     }
 
     #[test]
     fn description_control_char_del_in_template() {
-        check_serde_err(
+        check_description_err(
             r#"{
             "specificationVersion": "jobtemplate-2023-09",
             "name": "Job",
             "description": "\u007f",
             "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "foo"}}}}]
         }"#,
-            &["Description contains control characters"],
+            "Description contains control characters",
         );
     }
 
     #[test]
     fn description_control_char_9f_in_template() {
-        check_serde_err(
+        check_description_err(
             r#"{
             "specificationVersion": "jobtemplate-2023-09",
             "name": "Job",
             "description": "\u009f",
             "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "foo"}}}}]
         }"#,
-            &["Description contains control characters"],
+            "Description contains control characters",
         );
     }
 
@@ -922,9 +1153,9 @@ mod tests {
     fn description_too_long_multibyte_unicode() {
         let desc: String = std::iter::repeat_n('一', 2049).collect();
         let err = Description::new(&desc).unwrap_err();
-        assert!(
-            err.to_string().contains("exceeds 2048 characters"),
-            "Got: {err}"
+        assert_eq!(
+            err.to_string(),
+            "Validation error: Description exceeds 2048 characters"
         );
     }
 }

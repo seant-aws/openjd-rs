@@ -69,7 +69,7 @@ pub trait EvalContext {
     fn check_memory(&self, bytes: usize) -> Result<(), ExpressionError>;
     fn get_or_compile_regex(&mut self, pattern: &str) -> Result<regex::Regex, ExpressionError> {
         regex::RegexBuilder::new(pattern)
-            .size_limit(1 << 20)
+            .size_limit(crate::eval::evaluator::REGEX_SIZE_LIMIT)
             .build()
             .map_err(|e| ExpressionError::new(format!("Invalid regex: {e}")))
     }
@@ -78,7 +78,9 @@ pub trait EvalContext {
 /// Registry of functions available in expressions.
 #[derive(Clone, Default)]
 pub struct FunctionLibrary {
-    functions: HashMap<String, Vec<FunctionEntry>>,
+    // Overload lists are shared between clones and copied on first write,
+    // so deriving a profile's library from the default one is cheap.
+    functions: HashMap<String, Arc<Vec<FunctionEntry>>>,
 }
 
 impl FunctionLibrary {
@@ -100,13 +102,10 @@ impl FunctionLibrary {
             + Sync
             + 'static,
     {
-        self.functions
-            .entry(name.to_string())
-            .or_default()
-            .push(FunctionEntry {
-                signature,
-                implementation: Arc::new(implementation),
-            });
+        Arc::make_mut(self.functions.entry(name.to_string()).or_default()).push(FunctionEntry {
+            signature,
+            implementation: Arc::new(implementation),
+        });
     }
 
     /// Register from spec notation: `lib.register_sig("len", "(list[T1]) -> int", len_list)`
@@ -130,6 +129,72 @@ impl FunctionLibrary {
         Ok(())
     }
 
+    /// The message for a subscript or slice that no `__getitem__`
+    /// signature takes, given the receiver's type followed by the index's
+    /// (one argument) or the three bounds' (three arguments), as written.
+    /// Users write `x[i]` and `x[a:b:c]`, never `__getitem__`, so the
+    /// message names the receiver's type and, when the receiver takes a
+    /// subscript of this form, the index or bounds that do not fit:
+    ///
+    /// - `Cannot subscript type int` for a receiver no signature of the
+    ///   call's arity takes (with a library that has no slice signatures
+    ///   for it, a slice of a `string` is refused the same way, and with a
+    ///   library that has no `__getitem__`, every subscript);
+    /// - `Cannot subscript type list[int] with index of type string`;
+    /// - `Cannot subscript type list[int] with slice bounds of type string,
+    ///   nulltype, nulltype`.
+    ///
+    /// Whether the receiver takes a subscript of this form is
+    /// [`subscript_takes_receiver`](Self::subscript_takes_receiver), the test
+    /// the evaluator's receiver check uses, so the evaluator and the dispatch
+    /// agree on which case a call is.
+    pub(crate) fn subscript_error_message(&self, arg_types: &[ExprType]) -> String {
+        let Some((receiver, rest)) = arg_types.split_first() else {
+            return "Cannot subscript".to_string();
+        };
+        if !self.subscript_takes_receiver(receiver, arg_types.len()) || rest.is_empty() {
+            return format!("Cannot subscript type {receiver}");
+        }
+        let rest: Vec<String> = rest.iter().map(|t| t.to_string()).collect();
+        if rest.len() == 1 {
+            format!(
+                "Cannot subscript type {receiver} with index of type {}",
+                rest[0]
+            )
+        } else {
+            format!(
+                "Cannot subscript type {receiver} with slice bounds of type {}",
+                rest.join(", ")
+            )
+        }
+    }
+
+    /// Whether some `__getitem__` signature of `arity` parameters (the
+    /// receiver, then one index or three slice bounds) takes `receiver`
+    /// without coercion, whatever its index or bounds. The receiver is
+    /// matched with the signature's own index and bound types (their type
+    /// variables erased to `any`), so a library whose index is not an `int`
+    /// is judged by its own signatures.
+    pub(crate) fn subscript_takes_receiver(&self, receiver: &ExprType, arity: usize) -> bool {
+        self.get_signatures("__getitem__").iter().any(|entry| {
+            let params = entry.signature.sig_params();
+            if params.len() != arity {
+                return false;
+            }
+            let mut probe = Vec::with_capacity(arity);
+            probe.push(receiver.clone());
+            // A type variable in an index is erased, so the receiver binding
+            // it first (`(list[T1], T1)`) cannot make the probe fail.
+            for p in &params[1..] {
+                match p.erase_type_vars() {
+                    Ok(t) => probe.push(t),
+                    Err(_) => return false,
+                }
+            }
+            entry.signature.match_call(&probe).is_some()
+        })
+    }
+
     /// Get all entries for a function name.
     pub fn get_signatures(&self, name: &str) -> &[FunctionEntry] {
         self.functions
@@ -138,11 +203,36 @@ impl FunctionLibrary {
             .unwrap_or(&[])
     }
 
+    /// Replace the implementation of every overload of `name` whose
+    /// signature satisfies `matches` with one that returns
+    /// `unresolved[R]`, `R` being that overload's return type. Use it only
+    /// for overloads with a concrete return type: a type variable in `R`
+    /// would not be bound. The
+    /// signatures stay as they are, so type checking is unchanged; only a
+    /// call with concrete arguments, which would otherwise be evaluated,
+    /// gives an unresolved value instead. A name with no overloads is left
+    /// alone.
+    pub(crate) fn make_unresolved(&mut self, name: &str, matches: impl Fn(&ExprType) -> bool) {
+        let Some(entries) = self.functions.get_mut(name) else {
+            return;
+        };
+        if !entries.iter().any(|e| matches(&e.signature)) {
+            return;
+        }
+        for entry in Arc::make_mut(entries) {
+            if matches(&entry.signature) {
+                let ret = entry.signature.sig_return().clone();
+                entry.implementation = Arc::new(move |_, _| Ok(ExprValue::unresolved(ret.clone())));
+            }
+        }
+    }
+
     /// Merge another library's registrations into this one.
     #[must_use]
     pub fn merge(mut self, other: FunctionLibrary) -> Self {
         for (name, entries) in other.functions {
-            self.functions.entry(name).or_default().extend(entries);
+            Arc::make_mut(self.functions.entry(name).or_default())
+                .extend(Arc::unwrap_or_clone(entries));
         }
         self
     }
@@ -191,6 +281,12 @@ impl FunctionLibrary {
         skip_receiver_coercion: bool,
     ) -> Result<ExprValue, ExpressionError> {
         let entries = self.get_signatures(name);
+        if entries.is_empty() && name == "__getitem__" && matches!(args.len(), 2 | 4) {
+            let arg_types: Vec<ExprType> = args.iter().map(|a| a.expr_type()).collect();
+            return Err(ExpressionError::new(
+                self.subscript_error_message(&arg_types),
+            ));
+        }
         if entries.is_empty() {
             return Err(ExpressionError::from_kind(
                 ExpressionErrorKind::UnknownFunction {
@@ -225,17 +321,19 @@ impl FunctionLibrary {
             // capture it (`flatten(list[list[T1]]) -> list[T1]` would bind
             // its `T1` to an argument's `list[T1]`, typing `flatten` of a
             // `list[T1]` as `list[list[T1]]`).
-            let typing_args: Vec<ExprType> =
-                arg_types.iter().map(ExprType::erase_type_vars).collect();
-            let ret = match form_combinations(&typing_args) {
+            let typing_args = arg_types
+                .iter()
+                .map(ExprType::erase_type_vars)
+                .collect::<Result<Vec<_>, _>>()?;
+            let ret = match form_combinations(&typing_args)? {
                 Some(combinations) => unresolved_return_type(
                     name,
                     entries,
                     &combinations,
                     &typing_args,
                     skip_receiver_coercion,
-                ),
-                None => self.derive_return_type(name, &typing_args),
+                )?,
+                None => self.derive_return_type(name, &typing_args)?,
             };
             if let Some(ret) = ret {
                 return Ok(ExprValue::unresolved(ret));
@@ -311,6 +409,14 @@ impl FunctionLibrary {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+
+        // A subscript is written `x[i]` or `x[a:b:c]`, so its refusal names
+        // types, not `__getitem__` or its arity.
+        if name == "__getitem__" && matches!(n_args, 2 | 4) {
+            return Err(ExpressionError::new(
+                self.subscript_error_message(&arg_types),
+            ));
+        }
 
         // Check if it's a wrong arg count issue
         if !valid_arities.contains(&n_args) {
@@ -391,33 +497,47 @@ impl FunctionLibrary {
     /// one, is typed by its forms (`int | string` as `int` and `string`,
     /// `list[int | nulltype]` as `list[int]` and `list[nulltype]`): the
     /// result is the union of the return types of the combinations of forms
-    /// that match, or `None` when none does.
+    /// that match, or `Ok(None)` when none does.
     /// A list concatenation of known element types (a `range_expr` counting
     /// as a `list[int]`) has their common element type, as concatenating
     /// values gives, of unknown ones (or an operand of unknown type)
     /// `list[any]`, and of no common type the signature's type (`list[T3]`,
     /// or `list[T2]` for the range overloads). Any other call with an
     /// argument of unknown type (`any`, a bare type variable) that matches a
-    /// signature is `any`; one that matches none is `None` here (`call`
+    /// signature is `any`; one that matches none is `Ok(None)` here (`call`
     /// types it `any` when a signature has its arity).
-    pub fn derive_return_type(&self, name: &str, arg_types: &[ExprType]) -> Option<ExprType> {
+    ///
+    /// Returns [`ExpressionErrorKind::TypeTooDeep`] if the return type
+    /// would be deeper than [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH), as it
+    /// can be when a signature's return type wraps a type variable bound to
+    /// a deep argument type.
+    pub fn derive_return_type(
+        &self,
+        name: &str,
+        arg_types: &[ExprType],
+    ) -> Result<Option<ExprType>, ExpressionError> {
         // An argument's type variables are values of unknown type, typed
         // as `any` so the signature's own variables cannot capture them,
         // as `call` types them.
-        let arg_types: Vec<ExprType> = arg_types.iter().map(ExprType::erase_type_vars).collect();
+        let arg_types = arg_types
+            .iter()
+            .map(ExprType::erase_type_vars)
+            .collect::<Result<Vec<_>, _>>()?;
         let arg_types = arg_types.as_slice();
         // Past `MAX_FORM_COMBINATIONS` the arguments are typed as they are.
-        match form_combinations(arg_types) {
+        match form_combinations(arg_types)? {
             Some(combinations) if combinations.len() > 1 => {
-                let returns: Vec<ExprType> = combinations
-                    .iter()
-                    .filter_map(|c| self.derive_form_return_type(name, c))
-                    .collect();
-                if returns.is_empty() {
-                    return None;
+                let mut returns = Vec::new();
+                for c in &combinations {
+                    if let Some(r) = self.derive_form_return_type(name, c)? {
+                        returns.push(r);
+                    }
                 }
-                let ret = crate::types::merge_list_union(ExprType::union(returns));
-                Some(concat_return_type(name, arg_types, ret))
+                if returns.is_empty() {
+                    return Ok(None);
+                }
+                let ret = crate::types::merge_list_union(ExprType::union(returns)?)?;
+                concat_return_type(name, arg_types, ret).map(Some)
             }
             Some(combinations) => self.derive_form_return_type(name, &combinations[0]),
             None => self.derive_form_return_type(name, arg_types),
@@ -425,16 +545,22 @@ impl FunctionLibrary {
     }
 
     /// [`Self::derive_return_type`] for one combination of forms.
-    fn derive_form_return_type(&self, name: &str, arg_types: &[ExprType]) -> Option<ExprType> {
-        self.derive_return_type_by_signature(name, arg_types)
-            .map(|ret| refined_return_type(name, arg_types, ret))
+    fn derive_form_return_type(
+        &self,
+        name: &str,
+        arg_types: &[ExprType],
+    ) -> Result<Option<ExprType>, ExpressionError> {
+        match self.derive_return_type_by_signature(name, arg_types)? {
+            Some(ret) => refined_return_type(name, arg_types, ret).map(Some),
+            None => Ok(None),
+        }
     }
 
     fn derive_return_type_by_signature(
         &self,
         name: &str,
         arg_types: &[ExprType],
-    ) -> Option<ExprType> {
+    ) -> Result<Option<ExprType>, ExpressionError> {
         // Fast path: if no union args, try exact match first (matches Python's singleton optimization)
         let has_unions = arg_types
             .iter()
@@ -445,7 +571,7 @@ impl FunctionLibrary {
                     continue;
                 }
                 if let Some(bindings) = entry.signature.match_call(arg_types) {
-                    return Some(entry.signature.sig_return().substitute(&bindings));
+                    return entry.signature.sig_return().substitute(&bindings).map(Some);
                 }
             }
             // Try coercion
@@ -457,11 +583,11 @@ impl FunctionLibrary {
                     try_coerce_types(arg_types, entry.signature.sig_params(), false)
                 {
                     if let Some(bindings) = entry.signature.match_call(&coerced) {
-                        return Some(entry.signature.sig_return().substitute(&bindings));
+                        return entry.signature.sig_return().substitute(&bindings).map(Some);
                     }
                 }
             }
-            return None;
+            return Ok(None);
         }
 
         // Union path: flatten each arg's types into sets, then recurse per-signature.
@@ -513,18 +639,18 @@ impl FunctionLibrary {
                 HashMap::new(),
                 HashMap::new(),
                 &mut result_types,
-            );
+            )?;
         }
 
         if result_types.is_empty() {
-            return None;
+            return Ok(None);
         }
         result_types.sort_by_key(|a| a.to_string());
         result_types.dedup();
         if result_types.len() == 1 {
-            Some(result_types.into_iter().next().unwrap())
+            Ok(result_types.into_iter().next())
         } else {
-            Some(ExprType::union(result_types))
+            ExprType::union(result_types).map(Some)
         }
     }
 
@@ -538,12 +664,12 @@ impl FunctionLibrary {
         bindings: HashMap<crate::types::TypeCode, ExprType>,
         weak: HashMap<crate::types::TypeCode, ExprType>,
         result_types: &mut Vec<ExprType>,
-    ) {
+    ) -> Result<(), ExpressionError> {
         if idx == arg_type_sets.len() {
             let mut all = bindings;
             crate::types::apply_weak_bindings(&mut all, weak);
-            result_types.push(sig.sig_return().substitute(&all));
-            return;
+            result_types.push(sig.sig_return().substitute(&all)?);
+            return Ok(());
         }
         let param = &sig_params[idx];
         for arg_type in &arg_type_sets[idx] {
@@ -573,14 +699,23 @@ impl FunctionLibrary {
                         merged,
                         merged_weak,
                         result_types,
-                    );
+                    )?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Get the type of a property access.
-    pub fn get_property_type(&self, base_type: &ExprType, property_name: &str) -> Option<ExprType> {
+    ///
+    /// Returns `Ok(None)` if no type has the property, and
+    /// [`ExpressionErrorKind::TypeTooDeep`] as
+    /// [`derive_return_type`](Self::derive_return_type) does.
+    pub fn get_property_type(
+        &self,
+        base_type: &ExprType,
+        property_name: &str,
+    ) -> Result<Option<ExprType>, ExpressionError> {
         self.derive_return_type(
             &format!("__property_{property_name}__"),
             std::slice::from_ref(base_type),
@@ -636,28 +771,35 @@ const MAX_FORM_COMBINATIONS: usize = 64;
 /// (`list[int] + list[string]`, a run that always fails) leaves a type
 /// variable that the whole operands' join replaces
 /// (`list[int | nulltype] + list[string]` is `list[string]`).
-fn concat_return_type(name: &str, arg_types: &[ExprType], ret: ExprType) -> ExprType {
-    let as_list = |t: &ExprType| {
+fn concat_return_type(
+    name: &str,
+    arg_types: &[ExprType],
+    ret: ExprType,
+) -> Result<ExprType, ExpressionError> {
+    let as_list = |t: &ExprType| -> Result<ExprType, ExpressionError> {
         let t = match (t.code(), t.params()) {
             (crate::types::TypeCode::Unresolved, [inner]) => inner.clone(),
             _ => t.clone(),
         };
-        match t.code() {
-            crate::types::TypeCode::RangeExpr => ExprType::list(ExprType::INT),
+        Ok(match t.code() {
+            crate::types::TypeCode::RangeExpr => ExprType::fixed(ExprType::list(ExprType::INT)),
             // An operand of unknown type, which a run that succeeds has as
             // a list of unknown elements. (Arguments' type variables reach
             // here as `any`.)
-            crate::types::TypeCode::Any => ExprType::list(ExprType::ANY),
-            crate::types::TypeCode::Union => crate::types::merge_list_union(t),
+            crate::types::TypeCode::Any => ExprType::fixed(ExprType::list(ExprType::ANY)),
+            crate::types::TypeCode::Union => crate::types::merge_list_union(t)?,
             _ => t,
-        }
+        })
     };
     let [left, right] = arg_types else {
-        return ret;
+        return Ok(ret);
     };
-    let (left, right) = (as_list(left), as_list(right));
-    if name != "__add__" || !ret.is_symbolic() || !left.is_list() || !right.is_list() {
-        return ret;
+    if name != "__add__" || !ret.is_symbolic() {
+        return Ok(ret);
+    }
+    let (left, right) = (as_list(left)?, as_list(right)?);
+    if !left.is_list() || !right.is_list() {
+        return Ok(ret);
     }
     // `any` joins as `any`, and `unresolved` reads as its constraint: an
     // operand of unknown elements gives `list[any]`.
@@ -668,12 +810,12 @@ fn concat_return_type(name: &str, arg_types: &[ExprType], ret: ExprType) -> Expr
         ) || t.params().iter().any(unknown)
     }
     if unknown(&left) || unknown(&right) {
-        return ExprType::list(ExprType::ANY);
+        return Ok(ExprType::fixed(ExprType::list(ExprType::ANY)));
     }
-    match crate::types::join_list_element(&left, &right) {
-        Some(joined) => joined,
-        None => ret,
-    }
+    // Joining two lists' element types can build a type deeper than either
+    // side, past the limit for operands below it
+    // (`concatenation_join_past_the_limit_is_an_error`).
+    Ok(crate::types::join_list_element(&left, &right)?.unwrap_or(ret))
 }
 
 /// The return type of a type-only call that matched a signature as `ret`,
@@ -683,16 +825,20 @@ fn concat_return_type(name: &str, arg_types: &[ExprType], ret: ExprType) -> Expr
 /// Such an argument matches the first signature in the
 /// dispatch order (`any[0]` matches `__getitem__(string, int)`), which says
 /// nothing of the value a run passes, so the result may be any type.
-fn refined_return_type(name: &str, arg_types: &[ExprType], ret: ExprType) -> ExprType {
-    let concat = concat_return_type(name, arg_types, ret.clone());
+fn refined_return_type(
+    name: &str,
+    arg_types: &[ExprType],
+    ret: ExprType,
+) -> Result<ExprType, ExpressionError> {
+    let concat = concat_return_type(name, arg_types, ret.clone())?;
     if concat != ret {
-        return concat;
+        return Ok(concat);
     }
-    if arg_types.iter().any(is_unknown_type) {
+    Ok(if arg_types.iter().any(is_unknown_type) {
         ExprType::ANY
     } else {
         ret
-    }
+    })
 }
 
 /// Whether an argument's type is not known: `any` (a type variable in an
@@ -704,13 +850,21 @@ fn is_unknown_type(t: &ExprType) -> bool {
 /// The combinations of the arguments' list forms
 /// ([`crate::types::list_forms`]): one argument list per way of picking a
 /// form for each argument. `None` past [`MAX_FORM_COMBINATIONS`].
-fn form_combinations(arg_types: &[ExprType]) -> Option<Vec<Vec<ExprType>>> {
-    let forms: Vec<Vec<ExprType>> = arg_types.iter().map(crate::types::list_forms).collect();
-    let count = forms
+fn form_combinations(
+    arg_types: &[ExprType],
+) -> Result<Option<Vec<Vec<ExprType>>>, ExpressionError> {
+    let forms = arg_types
+        .iter()
+        .map(crate::types::list_forms)
+        .collect::<Result<Vec<_>, _>>()?;
+    let Some(count) = forms
         .iter()
         .try_fold(1usize, |n, f| n.checked_mul(f.len()))
-        .filter(|n| *n <= MAX_FORM_COMBINATIONS)?;
-    Some(
+        .filter(|n| *n <= MAX_FORM_COMBINATIONS)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
         (0..count)
             .map(|i| {
                 let mut rest = i;
@@ -724,7 +878,7 @@ fn form_combinations(arg_types: &[ExprType]) -> Option<Vec<Vec<ExprType>>> {
                     .collect()
             })
             .collect(),
-    )
+    ))
 }
 
 /// The return type of a call with an unresolved argument, typed from the
@@ -747,23 +901,27 @@ fn unresolved_return_type(
     combinations: &[Vec<ExprType>],
     arg_types: &[ExprType],
     skip_receiver_coercion: bool,
-) -> Option<ExprType> {
-    let form_return_type = |args: &[ExprType]| {
-        phase_return_type(entries, args, skip_receiver_coercion)
-            .map(|ret| refined_return_type(name, args, ret))
+) -> Result<Option<ExprType>, ExpressionError> {
+    let form_return_type = |args: &[ExprType]| -> Result<Option<ExprType>, ExpressionError> {
+        match phase_return_type(entries, args, skip_receiver_coercion)? {
+            Some(ret) => refined_return_type(name, args, ret).map(Some),
+            None => Ok(None),
+        }
     };
     if let [only] = combinations {
         return form_return_type(only);
     }
-    let returns: Vec<ExprType> = combinations
-        .iter()
-        .filter_map(|c| form_return_type(c))
-        .collect();
-    if returns.is_empty() {
-        return None;
+    let mut returns = Vec::new();
+    for c in combinations {
+        if let Some(r) = form_return_type(c)? {
+            returns.push(r);
+        }
     }
-    let ret = crate::types::merge_list_union(ExprType::union(returns));
-    Some(concat_return_type(name, arg_types, ret))
+    if returns.is_empty() {
+        return Ok(None);
+    }
+    let ret = crate::types::merge_list_union(ExprType::union(returns)?)?;
+    concat_return_type(name, arg_types, ret).map(Some)
 }
 
 /// Whether `entry` has a `list[nulltype]` parameter whose argument is not
@@ -778,13 +936,15 @@ fn unresolved_return_type(
 /// argument of type `list[nulltype]` — the empty form of a list with a
 /// union element type, or an empty literal.
 fn empty_list_overload_mismatch(entry: &FunctionEntry, arg_types: &[ExprType]) -> bool {
-    let empty = ExprType::list(ExprType::NULLTYPE);
+    static EMPTY: std::sync::LazyLock<ExprType> =
+        std::sync::LazyLock::new(|| ExprType::fixed(ExprType::list(ExprType::NULLTYPE)));
+    let empty = &*EMPTY;
     entry
         .signature
         .sig_params()
         .iter()
         .zip(arg_types)
-        .any(|(p, a)| *p == empty && *a != empty)
+        .any(|(p, a)| p == empty && a != empty)
 }
 
 /// The return type of the first signature the dispatch phases match for
@@ -793,7 +953,7 @@ fn phase_return_type(
     entries: &[FunctionEntry],
     arg_types: &[ExprType],
     skip_receiver_coercion: bool,
-) -> Option<ExprType> {
+) -> Result<Option<ExprType>, ExpressionError> {
     let entries: Vec<&FunctionEntry> = entries
         .iter()
         .filter(|e| !empty_list_overload_mismatch(e, arg_types))
@@ -802,7 +962,7 @@ fn phase_return_type(
     // Phase 1: exact match (non-generic)
     for entry in entries {
         if !entry.signature.is_symbolic() && entry.signature.match_call(arg_types).is_some() {
-            return Some(entry.signature.sig_return().clone());
+            return Ok(Some(entry.signature.sig_return().clone()));
         }
     }
     // Phase 2: coerced match (non-generic)
@@ -815,7 +975,7 @@ fn phase_return_type(
             )
             .is_some()
         {
-            return Some(entry.signature.sig_return().clone());
+            return Ok(Some(entry.signature.sig_return().clone()));
         }
     }
     // Phase 3: generic match, then generic with coercion
@@ -824,7 +984,7 @@ fn phase_return_type(
             continue;
         }
         if let Some(bindings) = entry.signature.match_call(arg_types) {
-            return Some(entry.signature.sig_return().substitute(&bindings));
+            return entry.signature.sig_return().substitute(&bindings).map(Some);
         }
         if let Some(coerced) = try_coerce_types(
             arg_types,
@@ -832,11 +992,11 @@ fn phase_return_type(
             skip_receiver_coercion,
         ) {
             if let Some(bindings) = entry.signature.match_call(&coerced) {
-                return Some(entry.signature.sig_return().substitute(&bindings));
+                return entry.signature.sig_return().substitute(&bindings).map(Some);
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Try to coerce argument types to match parameter types.
@@ -1093,7 +1253,7 @@ mod tests {
             )
             .unwrap();
         assert!(r.is_unresolved());
-        assert_eq!(r.expr_type(), ExprType::unresolved(ExprType::INT));
+        assert_eq!(r.expr_type(), ExprType::unresolved(ExprType::INT).unwrap());
     }
 
     #[test]
@@ -1124,7 +1284,8 @@ mod tests {
         lib.register_sig("__add__", "(int, int) -> int", add_int)
             .unwrap();
         assert_eq!(
-            lib.derive_return_type("__add__", &[ExprType::INT, ExprType::INT]),
+            lib.derive_return_type("__add__", &[ExprType::INT, ExprType::INT])
+                .unwrap(),
             Some(ExprType::INT)
         );
     }
@@ -1137,8 +1298,9 @@ mod tests {
         assert_eq!(
             lib.derive_return_type(
                 "__getitem__",
-                &[ExprType::list(ExprType::STRING), ExprType::INT]
-            ),
+                &[ExprType::list(ExprType::STRING).unwrap(), ExprType::INT]
+            )
+            .unwrap(),
             Some(ExprType::STRING)
         );
     }
@@ -1150,7 +1312,8 @@ mod tests {
             .unwrap();
         // int + float → coerce → float
         assert_eq!(
-            lib.derive_return_type("__add__", &[ExprType::INT, ExprType::FLOAT]),
+            lib.derive_return_type("__add__", &[ExprType::INT, ExprType::FLOAT])
+                .unwrap(),
             Some(ExprType::FLOAT)
         );
     }
@@ -1163,13 +1326,14 @@ mod tests {
         lib.register_sig("__add__", "(float, float) -> float", add_float)
             .unwrap();
         // (int | float) + int → int (from int+int) | float (from float coerced)
-        let union_arg = ExprType::union(vec![ExprType::INT, ExprType::FLOAT]);
+        let union_arg = ExprType::union(vec![ExprType::INT, ExprType::FLOAT]).unwrap();
         let result = lib
             .derive_return_type("__add__", &[union_arg, ExprType::INT])
+            .unwrap()
             .unwrap();
         assert_eq!(
             result,
-            ExprType::union(vec![ExprType::INT, ExprType::FLOAT])
+            ExprType::union(vec![ExprType::INT, ExprType::FLOAT]).unwrap()
         );
     }
 
@@ -1181,9 +1345,13 @@ mod tests {
         lib.register_sig("len", "(list[T1]) -> int", dummy_impl)
             .unwrap();
         // len(string | list[int]) → int (both return int)
-        let union_arg = ExprType::union(vec![ExprType::STRING, ExprType::list(ExprType::INT)]);
+        let union_arg = ExprType::union(vec![
+            ExprType::STRING,
+            ExprType::list(ExprType::INT).unwrap(),
+        ])
+        .unwrap();
         assert_eq!(
-            lib.derive_return_type("len", &[union_arg]),
+            lib.derive_return_type("len", &[union_arg]).unwrap(),
             Some(ExprType::INT)
         );
     }
@@ -1201,7 +1369,8 @@ mod tests {
             .unwrap();
         // A later argument's forms.
         assert_eq!(
-            lib.derive_return_type("f", &[ExprType::INT, tp("list[int | string]")]),
+            lib.derive_return_type("f", &[ExprType::INT, tp("list[int | string]")])
+                .unwrap(),
             Some(tp("int | string"))
         );
         let mut lib = FunctionLibrary::new();
@@ -1218,12 +1387,14 @@ mod tests {
             lib.derive_return_type(
                 "g",
                 &[tp("list[int | string]"), tp("list[int] | list[string]")]
-            ),
+            )
+            .unwrap(),
             Some(tp("bool | int | path | string"))
         );
         // Combinations that match no signature contribute nothing.
         assert_eq!(
-            lib.derive_return_type("g", &[tp("list[int] | int"), tp("list[string] | path")]),
+            lib.derive_return_type("g", &[tp("list[int] | int"), tp("list[string] | path")])
+                .unwrap(),
             Some(ExprType::STRING)
         );
     }
@@ -1240,10 +1411,11 @@ mod tests {
             lib.derive_return_type(
                 "h",
                 &[
-                    ExprType::list(ExprType::INT),
-                    ExprType::list(ExprType::FLOAT)
+                    ExprType::list(ExprType::INT).unwrap(),
+                    ExprType::list(ExprType::FLOAT).unwrap()
                 ]
-            ),
+            )
+            .unwrap(),
             Some(ExprType::parse("list[T3]").unwrap())
         );
     }
@@ -1262,12 +1434,14 @@ mod tests {
             .unwrap();
         let u = tp("int | bool | list[int] | range_expr | list[string]");
         assert_eq!(
-            lib.derive_return_type("f", &[u.clone(), u.clone(), u]),
+            lib.derive_return_type("f", &[u.clone(), u.clone(), u])
+                .unwrap(),
             Some(ExprType::FLOAT)
         );
         let p = tp("path | bool | list[int] | range_expr | list[string]");
         assert_eq!(
-            lib.derive_return_type("g", &[p.clone(), p.clone(), p]),
+            lib.derive_return_type("g", &[p.clone(), p.clone(), p])
+                .unwrap(),
             Some(ExprType::STRING)
         );
     }
@@ -1280,13 +1454,13 @@ mod tests {
         lib.register_sig("__property_parent__", "(path) -> path", dummy_impl)
             .unwrap();
         assert_eq!(
-            lib.get_property_type(&ExprType::PATH, "name"),
+            lib.get_property_type(&ExprType::PATH, "name").unwrap(),
             Some(ExprType::STRING)
         );
         assert_eq!(
-            lib.get_property_type(&ExprType::PATH, "parent"),
+            lib.get_property_type(&ExprType::PATH, "parent").unwrap(),
             Some(ExprType::PATH)
         );
-        assert_eq!(lib.get_property_type(&ExprType::INT, "name"), None);
+        assert_eq!(lib.get_property_type(&ExprType::INT, "name").unwrap(), None);
     }
 }

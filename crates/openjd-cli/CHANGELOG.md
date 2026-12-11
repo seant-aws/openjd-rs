@@ -5,6 +5,83 @@ All notable changes to this crate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-cli-v0.7.3...openjd-cli-v0.8.0) - 2026-12-02
+
+### Bug fixes
+
+- Type Task.Param and Task.RawParam from one mapping ([#638](https://github.com/OpenJobDescription/openjd-rs/pull/638)) ([#638](https://github.com/OpenJobDescription/openjd-rs/pull/638))
+
+
+### Features
+
+- [**breaking**] Decode the ENV_PARAMS template fields ([#641](https://github.com/OpenJobDescription/openjd-rs/pull/641)) ([#641](https://github.com/OpenJobDescription/openjd-rs/pull/641))
+
+
+## [0.7.3](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-cli-v0.7.2...openjd-cli-v0.7.3) - 2026-12-01
+
+### Bug fixes
+
+- Resolve an environment against its own resolved_symtab ([#632](https://github.com/OpenJobDescription/openjd-rs/pull/632)) ([#632](https://github.com/OpenJobDescription/openjd-rs/pull/632))
+
+- Leave literal paths unresolved in host-context checks ([#611](https://github.com/OpenJobDescription/openjd-rs/pull/611)) ([#611](https://github.com/OpenJobDescription/openjd-rs/pull/611))
+
+
+### Documentation
+
+- Add quality criterion Q10, comments and specs describe the current code ([#577](https://github.com/OpenJobDescription/openjd-rs/pull/577)) ([#577](https://github.com/OpenJobDescription/openjd-rs/pull/577))
+
+
+### Miscellaneous
+
+- Update Rust dependencies (jiff 1.0 and the lockfile) ([#619](https://github.com/OpenJobDescription/openjd-rs/pull/619)) ([#619](https://github.com/OpenJobDescription/openjd-rs/pull/619))
+
+
+### Performance
+
+- Parse the built-in function library once and drop needless copies in validation ([#621](https://github.com/OpenJobDescription/openjd-rs/pull/621)) ([#621](https://github.com/OpenJobDescription/openjd-rs/pull/621))
+
+
+## [0.7.2](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-cli-v0.7.1...openjd-cli-v0.7.2) - 2026-11-19
+
+### Miscellaneous
+
+- Updated the following local packages: openjd-expr, openjd-sessions, openjd-model
+
+
+## [0.7.1](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-cli-v0.7.0...openjd-cli-v0.7.1) - 2026-11-17
+
+### Miscellaneous
+
+- Replace unmaintained chrono with jiff for log timestamps ([#558](https://github.com/OpenJobDescription/openjd-rs/pull/558)) ([#558](https://github.com/OpenJobDescription/openjd-rs/pull/558))
+
+
+## [0.7.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-cli-v0.6.0...openjd-cli-v0.7.0) - 2026-11-14
+
+### Bug fixes
+
+- [**breaking**] Write a FLOAT given as a number the way Python's repr writes it ([#539](https://github.com/OpenJobDescription/openjd-rs/pull/539)) ([#539](https://github.com/OpenJobDescription/openjd-rs/pull/539))
+
+- Numeric strings in list parameter defaults and native list values ([#538](https://github.com/OpenJobDescription/openjd-rs/pull/538)) ([#538](https://github.com/OpenJobDescription/openjd-rs/pull/538))
+
+- Ignore white space around numeric strings everywhere they are parsed ([#530](https://github.com/OpenJobDescription/openjd-rs/pull/530)) ([#530](https://github.com/OpenJobDescription/openjd-rs/pull/530))
+
+- Retry TempDir cleanup on Windows and log cleanup failures ([#485](https://github.com/OpenJobDescription/openjd-rs/pull/485)) ([#485](https://github.com/OpenJobDescription/openjd-rs/pull/485))
+
+
+## [0.6.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-cli-v0.5.0...openjd-cli-v0.6.0) - 2026-11-09
+
+### Bug fixes
+
+- [**breaking**] Keep task, chunk, and value counts 64-bit on wasm32 ([#482](https://github.com/OpenJobDescription/openjd-rs/pull/482)) ([#482](https://github.com/OpenJobDescription/openjd-rs/pull/482))
+
+- Build CHUNK[INT] chunks without listing values or overflowing ([#473](https://github.com/OpenJobDescription/openjd-rs/pull/473)) ([#473](https://github.com/OpenJobDescription/openjd-rs/pull/473))
+
+
+### Features
+
+- [**breaking**] Apply path mapping rules with a trie ([#472](https://github.com/OpenJobDescription/openjd-rs/pull/472)) ([#472](https://github.com/OpenJobDescription/openjd-rs/pull/472))
+
+
 ## [0.5.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-cli-v0.4.1...openjd-cli-v0.5.0) - 2026-10-28
 
 ### Bug fixes

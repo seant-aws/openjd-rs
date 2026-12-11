@@ -52,12 +52,39 @@ openjd_sessions                 — crate root (most public items re-exported he
 ├── session_user                — SessionUser trait, PosixSessionUser, WindowsSessionUser
 ├── tempdir                     — TempDir, StickyBitPolicy, openjd_temp_dir
 ├── win32 (Windows only)        — Windows helpers (mostly crate-internal; get_process_user is public)
-└── win32_permissions (feature = "test-utils")
-                                — DACL helpers for integration tests
+├── win32_permissions (feature = "test-utils")
+│                               — DACL helpers for integration tests
+└── fuzzing (feature = "fuzzing", #[doc(hidden)])
+                                — crate-internal parsers re-exported for fuzz/
+```
+
+The `fuzzing` feature exists only for the out-of-tree fuzz harness in
+`fuzz/` and is not part of the stable API. It exposes the subprocess-output
+parsers, which are the most attacker-controlled input the runtime sees but
+are otherwise crate-private:
+
+```rust
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use crate::action_filter::{
+        redact_openjd_redacted_env_requests, ActionFilter, ActionMessageKind,
+        ActionMessageValue, FilterCallback,
+    };
+    pub const LOG_LINE_MAX_LENGTH: usize;
+    pub fn decode_backslashreplace(bytes: &[u8]) -> Cow<'_, str>;
+    pub fn truncate_line(line: &str) -> &str;
+    /// One output line through the filter, as the subprocess reader runs it:
+    /// (display line, passes through to the log, messages, saw openjd_fail).
+    pub fn process_line(
+        line: &str, filter: &mut ActionFilter, session_id: &str,
+    ) -> (String, bool, Vec<ActionMessage>, bool);
+}
 ```
 
 SubprocessResult is re-exported at the crate root. The `subprocess`,
-`action_filter`, `cross_user_helper`, `helper_binary`, `win32_locate`,
+`action_filter`, `cross_user_helper`, `helper_binary`, `win32_file_locks`,
+`win32_locate`, `win32_remove`,
 and (outside `test-utils`) `win32_permissions` modules are
 crate-internal.
 
@@ -72,9 +99,11 @@ calling subprocess primitives directly.
 ## Constants
 
 ```rust
-/// Default notify period for `NOTIFY_THEN_TERMINATE` cancellation when
-/// the action itself does not specify a `notifyPeriodInSeconds`.
-/// Matches the OpenJD spec default.
+/// Notify period a cross-user cancel command uses after the helper has
+/// the action's Run command, when the action's cancel method failed to
+/// resolve and the caller gave no `time_limit` (see
+/// embedded-cross-user-helper.md § Choosing the cancel command). Not the default grace of an action: that is 120 s for
+/// `onRun` and 30 s for environment actions (runners.md).
 pub const session::DEFAULT_CANCEL_NOTIFY_PERIOD_SECS: u64 = 5;
 ```
 
@@ -102,6 +131,9 @@ impl Session {
     // ── Accessors ──
 
     pub fn session_id(&self) -> &str;
+    /// The lifecycle state. `ReadyEnding` is derived, not stored: it is
+    /// `Ready` while the session is ending-only (session.md § Brittle
+    /// Sessions).
     pub fn state(&self) -> SessionState;
     /// The session working directory: a new directory directly under the
     /// session root, named with 8 random characters from `[a-z0-9_]`.
@@ -119,6 +151,17 @@ impl Session {
     pub fn action_status(&self) -> Option<ActionStatus>;
 
     // ── Lifecycle actions (async) ──
+    //
+    // An error from these methods is either a rejection from the
+    // up-front checks (wrong state, an unknown or duplicate environment,
+    // LIFO order, the wrap-layer rule, run_subprocess's argument checks),
+    // which changes nothing, or a failed action, which makes the session
+    // ending-only. For a failure before the subprocess starts the action
+    // status is Failed with the error's message; for an onEnter/onExit
+    // that runs and ends non-Success the error is EnvironmentScriptFailed
+    // and the status is the script's own terminal state (Failed, Canceled
+    // or Timeout). A failed enter_environment leaves the environment
+    // entered. See session.md § Failures before an action starts.
 
     /// Enter an environment (runs its `onEnter` action, if any).
     /// Returns the identifier used to later `exit_environment`.
@@ -126,10 +169,13 @@ impl Session {
     /// `resolved_symtab` is the filtered symbol table produced by
     /// `openjd_model::convert_environment_with_symtab`; it carries
     /// only the symbols this environment references. Passing it here is
-    /// equivalent to setting `Environment::resolved_symtab` — the
-    /// argument is folded onto the stored environment, so later readers
-    /// (such as the RFC 0008 wrap hooks) see it either way. If both are
-    /// supplied, the argument wins.
+    /// equivalent to setting `Environment::resolved_symtab`: the
+    /// environment resolves against the argument when it is given and
+    /// against `env.resolved_symtab` otherwise, and the table used is
+    /// folded onto the stored environment, so later readers
+    /// (`exit_environment`, the RFC 0008 wrap hooks) see it either way.
+    /// If both are supplied, the argument wins. With neither, the
+    /// session builds the table from its job parameter values.
     ///
     /// `os_env_vars` supplements the session-level env var map for
     /// this action only.
@@ -156,10 +202,23 @@ impl Session {
     /// last-entered environment first. Fails with
     /// `SessionError::LifoViolation` if called out of order.
     ///
-    /// `keep_session_running: true` keeps the session in the Ready
-    /// state for subsequent `run_task` / `enter_environment` calls.
-    /// `false` transitions the session to ReadyEnding after this
-    /// exit completes, blocking further work.
+    /// `keep_session_running: false` makes the session ending-only,
+    /// so it is ReadyEnding after this exit completes, blocking
+    /// further work. `true` only means "don't make the session
+    /// ending-only on this exit", so a session that was Ready stays
+    /// Ready for later `run_task` / `enter_environment` calls unless
+    /// the exit fails — either before its action starts (building the
+    /// symbol table, path mapping, wrap-hook setup) or with an `onExit`
+    /// that ends Failed, Canceled or Timeout — like any other action.
+    /// The `onExit` resolves against `resolved_symtab` when it is given
+    /// and against the table the environment was entered with when it is
+    /// `None`. A `resolved_symtab` that can't build the symbol table
+    /// doesn't fail the exit while the table the environment was entered
+    /// with still builds: the `onExit` runs with that one and the session
+    /// log records a warning (session.md § Exit).
+    /// It never brings an ending-only session back to Ready, for example
+    /// after an earlier action ended Failed, Canceled or Timeout;
+    /// only `clear_ending_only` does that.
     pub async fn exit_environment(
         &mut self,
         identifier: &EnvironmentIdentifier,
@@ -198,11 +257,14 @@ impl Session {
 
     // ── Cancellation and cleanup ──
 
-    /// Cancel the currently running action. `time_limit` controls
-    /// the cancel method: `Some(zero)` forces immediate terminate;
-    /// `Some(d)` sends a notify followed by terminate after `d`;
-    /// `None` uses the action's declared `notifyPeriodInSeconds` (or
-    /// `DEFAULT_CANCEL_NOTIFY_PERIOD_SECS` if not specified).
+    /// Cancel the currently running action with its own cancel
+    /// method. A `TERMINATE` action (including one that declares no
+    /// cancelation) is killed at once. A `NOTIFY_THEN_TERMINATE` action
+    /// is notified and killed after its declared grace, capped at
+    /// `time_limit`; `Some(zero)` kills at once. Same-user and
+    /// cross-user sessions follow the same rule, except that cross-user
+    /// sends the grace in whole seconds, truncated: a grace under one
+    /// second kills at once without the notify signal.
     ///
     /// `mark_action_failed: true` reports a cancelled action as
     /// Failed rather than Canceled in the final `ActionResult`. This
@@ -219,10 +281,30 @@ impl Session {
     /// the life of the session; see session.md § SessionCancelHandle.
     pub fn cancel_handle(&self) -> SessionCancelHandle;
 
+    /// Take the session out of ending-only mode: ReadyEnding → Ready.
+    /// The only way back to Ready after a Failed, Canceled or Timeout
+    /// action or an ending `exit_environment`, whatever set it. Fails
+    /// with `SessionError::InvalidState` in any other state. Runs no
+    /// action and leaves the entered environments, the last action
+    /// status and the environment variables as they were. Fails with
+    /// `SessionError::SessionCanceled`, changing nothing, when the
+    /// session-wide `SessionConfig.cancel_token` has been canceled — that
+    /// cancellation is permanent, so the session can't return to Ready.
+    /// A per-action cancel doesn't block it.
+    ///
+    /// Use with care: by default a session only allows shutdown after
+    /// a failure. This is for callers that deliberately keep running
+    /// work after that, and they take responsibility for the
+    /// session's state (session.md § Brittle Sessions).
+    pub fn clear_ending_only(&mut self) -> Result<(), SessionError>;
+
     /// Remove the working directory and associated temp files.
     /// Called automatically on drop as a safety net, but callers
     /// should call it explicitly at the end of a session to surface
-    /// cleanup errors.
+    /// cleanup errors. On Windows it can block for 31 s or more per
+    /// directory while it waits for other processes to release files
+    /// (see `TempDir::cleanup`). A directory it cannot remove is logged
+    /// at error level, not returned.
     pub fn cleanup(&mut self);
 
     // ── Builder-style configuration (post-construction) ──
@@ -271,7 +353,16 @@ impl Session {
     /// Build the action-time symbol table: Param.*, RawParam.*,
     /// Task.Param.*, Task.RawParam.*, Session.WorkingDirectory, and
     /// (if base is provided) everything already in the resolved
-    /// step-scope symbol table.
+    /// step-scope symbol table. Fails with `SessionError::Runtime` when
+    /// `base` cannot be deserialized; when, with no base, a job parameter
+    /// value cannot be coerced to its declared type (a LIST[PATH] value may
+    /// also be a single path); when a task parameter
+    /// value other than CHUNK[INT] cannot be coerced to its declared type;
+    /// when a PATH value, with or without a base, is not a string or path,
+    /// or a LIST[PATH] value is not a list of them or a single path (see
+    /// session.md); when a path is longer than
+    /// `openjd_expr::path_mapping::MAX_PATH_LEN`; or when two keys
+    /// conflict. Every error but the first names the symbol key.
     pub fn build_symbol_table(
         &self,
         task_parameter_values: Option<&TaskParameterSet>,
@@ -289,10 +380,20 @@ pipeline). Production callers should use `with_config`.
 ```rust
 impl Session {
     pub fn new_for_test(working_directory: PathBuf) -> Self;
+    /// Never clears ending-only mode: `ReadyEnding` turns it on, and any
+    /// other state leaves it as it was, so `Ready` on an ending-only
+    /// session reports `ReadyEnding`.
     pub fn set_state_for_test(&mut self, state: SessionState);
     pub fn set_job_parameter_values_for_test(&mut self, values: JobParameterValues);
     pub fn set_cancel_writer_for_test(&mut self, writer: std::fs::File);
     pub fn set_helper_auth_token_for_test(&mut self, token: String);
+    /// Called on the session thread after each later action registers for
+    /// cancellation and right before its Run command goes to the
+    /// cross-user helper, so a test can cancel in that window.
+    pub fn set_before_helper_run_hook_for_test(&mut self, hook: Arc<dyn Fn() + Send + Sync>);
+    /// Makes every later dup of the cross-user cancel pipe fail, so
+    /// `clone_cancel_writer` returns `None`; no cancel path needs a dup.
+    pub fn fail_cancel_pipe_dup_for_test(&mut self);
     pub fn clone_cancel_writer(&self) -> Option<std::fs::File>;
 }
 ```
@@ -465,7 +566,8 @@ pub enum SessionState {
     Running,
     /// Cancellation has been requested; the subprocess is being torn down.
     Canceling,
-    /// Environments can still be exited but no new actions can start.
+    /// Ending-only: environments can still be exited but no new actions
+    /// can start until `Session::clear_ending_only` is called.
     ReadyEnding,
     /// All environments exited; `cleanup()` may be called.
     Ended,
@@ -764,6 +866,18 @@ safe to share across threads, even though `windows-rs` marks `HANDLE`
 as `!Send` by convention. See the source for the full safety
 argument.
 
+The Windows items name types from the `windows` crate:
+`windows::Win32::Foundation::HANDLE` here and on the `win32` module's
+`LogonToken`, `SpawnedProcess`, `spawn_as_user*` and
+`environment_for_user`, and `windows::core::Error` (the
+`windows-result` crate's `Error`) as the error of `get_process_user`,
+`logon_user` and `environment_for_user`. These are the types of
+`windows` 0.101 (see `crates/openjd-sessions/Cargo.toml`). A caller that
+constructs one of these values or names its type must use `windows`
+0.101 (or `windows-result` 0.101), because each `0.x` release of these
+crates defines distinct types. A bump of the `windows` requirement is a
+breaking change for those callers.
+
 ## Embedded Files
 
 ```rust
@@ -901,7 +1015,9 @@ pub struct TempDir { /* private fields */ }
 impl TempDir {
     /// `dir`: parent directory (defaults to `openjd_temp_dir(None)`).
     /// `prefix`: name prefix for the new subdirectory.
-    /// `user`: if cross-user, sets group ownership and 0o770 perms.
+    /// `user`: if cross-user, sets group ownership and 0o770 perms;
+    /// fails with `SessionError::PathPermissions` (never widening the
+    /// mode) when the user's group cannot be resolved or set.
     pub fn new(
         dir: Option<&Path>,
         prefix: Option<&str>,
@@ -910,6 +1026,21 @@ impl TempDir {
 
     pub fn path(&self) -> &Path;
 
+    /// Removes the directory and everything in it. A second call returns
+    /// `Ok(())` without touching the disk, even if the first call failed.
+    ///
+    /// On Windows this blocks for at least about 31 s when something in the
+    /// directory is held open (longer with many files): each pass deletes what
+    /// it can, and a pass that
+    /// leaves anything behind is retried after 1, 2, 4, 8 and 16 s. Each failed
+    /// pass logs a warning naming the files that could not be deleted and the
+    /// processes holding them open. On other platforms a failure returns at
+    /// once. Each failed pass also spends time finding the holders: seconds
+    /// when hundreds of files are held, up to about 20 s on a slow machine.
+    /// Errors with
+    /// `SessionError::TempDir`, carrying the first error of the last pass,
+    /// including `NotFound` when the directory was gone before the first
+    /// pass. See tempdir.md "Cleanup retries on Windows".
     pub fn cleanup(&mut self) -> Result<(), SessionError>;
 }
 
@@ -1032,6 +1163,12 @@ pub enum SessionError {
     /// `extend_path_mapping_rules`. Display:
     /// "Invalid path mapping rules: path mapping rule <i>: <reason>".
     InvalidPathMappingRule(openjd_expr::InvalidPathMappingRule),
+
+    /// `clear_ending_only()` called after the session-wide
+    /// `SessionConfig.cancel_token` was canceled. That cancellation is
+    /// permanent (a tokio token can't be reset), so the session can't be
+    /// returned to Ready; only `exit_environment` and `cleanup` remain.
+    SessionCanceled,
 }
 ```
 
@@ -1056,8 +1193,11 @@ backed by an embedded cross-user helper binary:
 
 - POSIX: a single `sudo -i <helper>` is spawned at session creation.
   Subsequent actions are dispatched through the helper's stdin/stdout
-  IPC, avoiding the ~1s sudo startup cost per action. Cancellation
-  flows through a separate `cancel_writer` stdin FD.
+  IPC, avoiding the ~1s sudo startup cost per action. Cancel commands
+  from `cancel_action` and `SessionCancelHandle` go through
+  `cancel_writer`, a dup of the helper's stdin made at setup and shared
+  by every handle. A cancel that arrives before the action's Run command,
+  a timeout and a bare token cancel go through the helper's own stdin.
 - Windows: similar design using `CreateProcessWithLogonW` or
   `CreateProcessAsUserW` depending on which `WindowsSessionUser` mode
   is in use.

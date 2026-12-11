@@ -24,9 +24,13 @@ pub mod tempdir;
 #[cfg(windows)]
 pub mod win32;
 #[cfg(windows)]
+pub(crate) mod win32_file_locks;
+#[cfg(windows)]
 pub(crate) mod win32_locate;
 #[cfg(all(windows, not(feature = "test-utils")))]
 pub(crate) mod win32_permissions;
+#[cfg(windows)]
+pub(crate) mod win32_remove;
 // Under the `test-utils` feature, expose win32_permissions to integration
 // tests so they can drive DACL setup through the library's own API
 // (matching the Python reference's use of `WindowsPermissionHelper`).
@@ -41,6 +45,65 @@ pub mod win32_permissions;
 #[cfg(test)]
 #[path = "helper/src/framer.rs"]
 mod helper_framer;
+
+// The helper's wire protocol, included under test only so
+// `cross_user_helper::helper_cancel_line`'s output can be parsed by the
+// helper's own `Command` deserializer. The session doesn't use it at run
+// time, so most of its items are unused here.
+#[cfg(test)]
+#[path = "helper/src/protocol.rs"]
+#[allow(dead_code)]
+mod helper_protocol;
+
+/// Crate-internal parsers exposed for the fuzz harness in `fuzz/`.
+///
+/// Subprocess stdout is the most attacker-controlled input the session
+/// runtime sees, but the code that parses it is crate-private. This module
+/// re-exports exactly that code so `fuzz/` can drive it directly instead of
+/// spawning a process per input. Not part of the public API; it exists only
+/// under the `fuzzing` feature and may change without notice.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use crate::action_filter::{
+        redact_openjd_redacted_env_requests, ActionFilter, ActionMessageKind, ActionMessageValue,
+        FilterCallback,
+    };
+
+    /// Max bytes of one subprocess output line (`subprocess::LOG_LINE_MAX_LENGTH`).
+    pub const LOG_LINE_MAX_LENGTH: usize = crate::subprocess::LOG_LINE_MAX_LENGTH;
+
+    /// `subprocess::decode_backslashreplace`: decode raw child output bytes.
+    pub fn decode_backslashreplace(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+        crate::subprocess::decode_backslashreplace(bytes)
+    }
+
+    /// `subprocess::truncate_line`: cap a line at `LOG_LINE_MAX_LENGTH` bytes.
+    pub fn truncate_line(line: &str) -> &str {
+        crate::subprocess::truncate_line(line)
+    }
+
+    /// `subprocess::process_line`: run one decoded output line through the
+    /// filter exactly as the subprocess reader does. Returns the display
+    /// line, whether it passes through to the log, every `ActionMessage`
+    /// the line produced, and whether it reported `openjd_fail`.
+    pub fn process_line(
+        line: &str,
+        filter: &mut ActionFilter,
+        session_id: &str,
+    ) -> (String, bool, Vec<crate::ActionMessage>, bool) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut saw_fail = false;
+        let (display, pass_through) =
+            crate::subprocess::process_line(line, filter, session_id, &tx, &mut saw_fail);
+        drop(tx);
+        let mut messages = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            messages.push(m);
+        }
+        (display, pass_through, messages, saw_fail)
+    }
+}
 
 // Re-export path mapping from openjd-expr (mirrors Python where sessions re-exports from expr)
 pub use openjd_expr::path_mapping;

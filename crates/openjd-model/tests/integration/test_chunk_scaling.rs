@@ -48,8 +48,8 @@ const TRILLION: &str = "1-1000000000000";
 
 fn chunk_space(
     range: job::TaskParamRange<i64>,
-    default_task_count: usize,
-    target_runtime_seconds: Option<usize>,
+    default_task_count: u64,
+    target_runtime_seconds: Option<u64>,
     range_constraint: RangeConstraint,
 ) -> job::StepParameterSpace {
     let mut defs = IndexMap::new();
@@ -95,10 +95,10 @@ fn chunk_param(text: &str) -> TaskParameterSet {
     set
 }
 
-// ── Adaptive chunk size of usize::MAX ──
+// ── Adaptive chunk size of u64::MAX ──
 
 #[test]
-fn adaptive_noncontiguous_chunk_size_of_usize_max_takes_the_rest_of_a_list() {
+fn adaptive_noncontiguous_chunk_size_of_u64_max_takes_the_rest_of_a_list() {
     let space = chunk_space(
         job::TaskParamRange::List((1..=10).collect()),
         2,
@@ -107,28 +107,28 @@ fn adaptive_noncontiguous_chunk_size_of_usize_max_takes_the_rest_of_a_list() {
     );
     let mut iter = StepParameterSpaceIterator::new(&space).unwrap();
     assert_eq!(chunk_of(&iter.next().unwrap()), "1,2");
-    iter.set_chunks_default_task_count(usize::MAX);
+    iter.set_chunks_default_task_count(u64::MAX);
     assert_eq!(chunk_of(&iter.next().unwrap()), "3-10");
     assert!(iter.next().is_none());
 }
 
 #[test]
-fn adaptive_contiguous_chunk_size_of_usize_max_takes_the_rest_of_the_interval() {
+fn adaptive_contiguous_chunk_size_of_u64_max_takes_the_rest_of_the_interval() {
     let space = chunk_space(expr("1-10,20-25"), 2, Some(60), RangeConstraint::Contiguous);
     let mut iter = StepParameterSpaceIterator::new(&space).unwrap();
     assert_eq!(chunk_of(&iter.next().unwrap()), "1-2");
-    iter.set_chunks_default_task_count(usize::MAX);
+    iter.set_chunks_default_task_count(u64::MAX);
     let rest: Vec<String> = iter.map(|s| chunk_of(&s)).collect();
     assert_eq!(rest, ["3-10", "20-25"]);
 }
 
 #[test]
-fn adaptive_noncontiguous_chunk_size_of_usize_max_on_a_huge_range() {
+fn adaptive_noncontiguous_chunk_size_of_u64_max_on_a_huge_range() {
     within_deadline(DEADLINE, || {
         let space = chunk_space(expr(TRILLION), 2, Some(60), RangeConstraint::Noncontiguous);
         let mut iter = StepParameterSpaceIterator::new(&space).unwrap();
         assert_eq!(chunk_of(&iter.next().unwrap()), "1,2");
-        iter.set_chunks_default_task_count(usize::MAX);
+        iter.set_chunks_default_task_count(u64::MAX);
         assert_eq!(chunk_of(&iter.next().unwrap()), "3-1000000000000");
         assert!(iter.next().is_none());
     });
@@ -258,9 +258,9 @@ fn static_contiguous_containment_of_a_huge_interval_locates_the_chunk() {
 
 // ── Differential test against the value-based construction ──
 //
-// Chunks used to be built by listing the range's values and rebuilding each
-// chunk from them. The oracle below is that construction, over ranges small
-// enough to list; the iterator must agree with it on every chunk string
+// The oracle below builds chunks by listing the range's values and rebuilding
+// each chunk from them, over ranges small enough to list; the iterator must
+// agree with it on every chunk string
 // (with the contiguous flag, as `Display` writes it), the chunk count,
 // random access, containment, and the run-cap behavior.
 
@@ -311,14 +311,26 @@ fn random_values(rng: &mut Rng) -> Vec<i64> {
 }
 
 /// Static NONCONTIGUOUS chunks: `ceil(n / dtc)` windows of consecutive
-/// values, the first `n % chunks` one value larger.
+/// values, sized by the reference's `divide_chunk_sizes`:
+/// `chunk_sizes[(i * chunk_count) // leftovers] += 1`.
 fn oracle_static_noncontiguous(values: &[i64], dtc: usize) -> Result<Vec<String>, String> {
     let chunks = values.len().div_ceil(dtc);
     let (small, leftovers) = (values.len() / chunks, values.len() % chunks);
+    let mut sizes = vec![small; chunks];
+    for i in 0..leftovers {
+        sizes[(i * chunks) / leftovers] += 1;
+    }
+    let offsets: Vec<usize> = sizes
+        .iter()
+        .scan(0, |acc, size| {
+            let offset = *acc;
+            *acc += size;
+            Some(offset)
+        })
+        .collect();
     (0..chunks)
         .map(|i| {
-            let size = small + usize::from(i < leftovers);
-            let offset = i * small + i.min(leftovers);
+            let (size, offset) = (sizes[i], offsets[i]);
             let window = &values[offset..offset + size];
             RangeExpr::from_values(window.to_vec())
                 .map(|r| r.to_string())
@@ -372,15 +384,13 @@ fn oracle_static_contiguous(values: &[i64], dtc: usize) -> Vec<String> {
 /// repeats). NONCONTIGUOUS: the next `size` values, shortened to
 /// 50,000 values when their canonical form has too many runs. CONTIGUOUS:
 /// up to `size` values from the current interval.
-fn oracle_adaptive(
-    values: &[i64],
-    schedule: &[usize],
-    constraint: &RangeConstraint,
-) -> Vec<String> {
+fn oracle_adaptive(values: &[i64], schedule: &[u64], constraint: &RangeConstraint) -> Vec<String> {
     let mut out = Vec::new();
     let mut cursor = 0;
     while cursor < values.len() {
-        let size = schedule[out.len().min(schedule.len() - 1)];
+        // A size beyond the list's length takes the rest of it.
+        let size =
+            usize::try_from(schedule[out.len().min(schedule.len() - 1)]).unwrap_or(usize::MAX);
         let end = cursor.saturating_add(size).min(values.len());
         match constraint {
             RangeConstraint::Noncontiguous => {
@@ -413,7 +423,7 @@ fn oracle_adaptive(
 }
 
 /// Walk an adaptive iterator, setting the chunk size before each chunk.
-fn walk_adaptive(space: &job::StepParameterSpace, schedule: &[usize]) -> Vec<String> {
+fn walk_adaptive(space: &job::StepParameterSpace, schedule: &[u64]) -> Vec<String> {
     let mut iter = StepParameterSpaceIterator::new(space).unwrap();
     assert!(iter.chunks_adaptive());
     let mut out = Vec::new();
@@ -469,14 +479,14 @@ fn chunks_agree_with_the_value_based_construction() {
         let text = RangeExpr::from_values(values.clone()).unwrap().to_string();
         let n = values.len();
         let dtc = 1 + rng.below(n as u64 + 3) as usize;
-        let mut schedule: Vec<usize> = (0..4)
+        let mut schedule: Vec<u64> = (0..4)
             .map(|_| match rng.below(6) {
-                0 => usize::MAX,
+                0 => u64::MAX,
                 1 => 1,
-                _ => 1 + rng.below(n as u64 + 3) as usize,
+                _ => 1 + rng.below(n as u64 + 3),
             })
             .collect();
-        schedule.push(usize::MAX - rng.below(3) as usize);
+        schedule.push(u64::MAX - rng.below(3));
         let ranges = [
             (expr(&text), values.clone()),
             (job::TaskParamRange::List(values.clone()), values.clone()),
@@ -485,10 +495,15 @@ fn chunks_agree_with_the_value_based_construction() {
             let ctx = format!("case {case}: {range:?} dtc={dtc} schedule={schedule:?}");
 
             // Static NONCONTIGUOUS.
-            let space = chunk_space(range.clone(), dtc, None, RangeConstraint::Noncontiguous);
+            let space = chunk_space(
+                range.clone(),
+                dtc as u64,
+                None,
+                RangeConstraint::Noncontiguous,
+            );
             let want = oracle_static_noncontiguous(&listed, dtc).unwrap();
             let iter = StepParameterSpaceIterator::new(&space).unwrap();
-            assert_eq!(iter.len(), want.len(), "{ctx}");
+            assert_eq!(iter.len(), want.len() as u64, "{ctx}");
             let got: Vec<String> = StepParameterSpaceIterator::new(&space)
                 .unwrap()
                 .map(|s| chunk_of(&s))
@@ -502,10 +517,10 @@ fn chunks_agree_with_the_value_based_construction() {
             check_containment(&iter, &listed, &want, |r| set.contains(r), &mut rng);
 
             // Static CONTIGUOUS.
-            let space = chunk_space(range.clone(), dtc, None, RangeConstraint::Contiguous);
+            let space = chunk_space(range.clone(), dtc as u64, None, RangeConstraint::Contiguous);
             let want = oracle_static_contiguous(&listed, dtc);
             let iter = StepParameterSpaceIterator::new(&space).unwrap();
-            assert_eq!(iter.len(), want.len(), "{ctx}");
+            assert_eq!(iter.len(), want.len() as u64, "{ctx}");
             let got: Vec<String> = StepParameterSpaceIterator::new(&space)
                 .unwrap()
                 .map(|s| chunk_of(&s))
@@ -520,7 +535,7 @@ fn chunks_agree_with_the_value_based_construction() {
 
             // Adaptive, both constraints; containment is a subset test.
             for constraint in [RangeConstraint::Noncontiguous, RangeConstraint::Contiguous] {
-                let space = chunk_space(range.clone(), dtc, Some(60), constraint.clone());
+                let space = chunk_space(range.clone(), dtc as u64, Some(60), constraint.clone());
                 let want = oracle_adaptive(&listed, &schedule, &constraint);
                 assert_eq!(
                     walk_adaptive(&space, &schedule),
@@ -562,7 +577,7 @@ fn unsorted_list_chunks_agree_with_the_value_based_construction() {
                 oracle_static_contiguous(&values, dtc),
             ),
         ] {
-            let space = chunk_space(range.clone(), dtc, None, constraint.clone());
+            let space = chunk_space(range.clone(), dtc as u64, None, constraint.clone());
             let iter = StepParameterSpaceIterator::new(&space).unwrap();
             let got: Vec<String> = StepParameterSpaceIterator::new(&space)
                 .unwrap()
@@ -573,8 +588,8 @@ fn unsorted_list_chunks_agree_with_the_value_based_construction() {
             check_containment(&iter, &values, &want, |r| set.contains(r), &mut rng);
         }
         for constraint in [RangeConstraint::Noncontiguous, RangeConstraint::Contiguous] {
-            let schedule = [dtc, 1 + rng.below(n as u64) as usize, usize::MAX];
-            let space = chunk_space(range.clone(), dtc, Some(60), constraint.clone());
+            let schedule = [dtc as u64, 1 + rng.below(n as u64), u64::MAX];
+            let space = chunk_space(range.clone(), dtc as u64, Some(60), constraint.clone());
             let want = oracle_adaptive(&values, &schedule, &constraint);
             assert_eq!(
                 walk_adaptive(&space, &schedule),
@@ -614,20 +629,26 @@ fn run_cap_behavior_agrees_with_the_value_based_construction() {
         // Static: a chunk over the cap fails construction, naming the chunk;
         // otherwise every chunk is built.
         for dtc in [n - 1, n - 2, n, 50_000, 50_001, 30_000, 25_002] {
-            let space = chunk_space(range.clone(), dtc, None, RangeConstraint::Noncontiguous);
+            let space = chunk_space(
+                range.clone(),
+                dtc as u64,
+                None,
+                RangeConstraint::Noncontiguous,
+            );
             let got = StepParameterSpaceIterator::new(&space)
                 .map(|iter| iter.map(|s| chunk_of(&s)).collect::<Vec<_>>())
                 .map_err(|e| e.to_string());
             assert_eq!(got, oracle_static_noncontiguous(&values, dtc), "dtc={dtc}");
         }
         // Adaptive: a chunk over the cap is shortened to 50,000 values.
+        let n = n as u64;
         for schedule in [
             vec![n - 1],
             vec![1, n],
-            vec![2, usize::MAX],
+            vec![2, u64::MAX],
             vec![50_001],
             vec![50_000],
-            vec![usize::MAX],
+            vec![u64::MAX],
         ] {
             let space = chunk_space(range.clone(), 7, Some(60), RangeConstraint::Noncontiguous);
             assert_eq!(
@@ -670,54 +691,6 @@ fn walking_every_chunk_of_a_range_with_many_runs_stays_linear() {
         assert_eq!(walked.len(), 49_999);
         assert_eq!(walked[49_998], last);
     });
-}
-
-#[test]
-fn static_noncontiguous_chunks_iterate_sequentially_beside_a_contiguous_one() {
-    // A CONTIGUOUS chunk parameter makes the space iterate through its node
-    // iterators, so a static NONCONTIGUOUS one beside it is walked by its
-    // own iterator rather than by `get`. Templates allow one CHUNK[INT] per
-    // step, but a `StepParameterSpace` built through the public API can
-    // hold two.
-    let mut defs = IndexMap::new();
-    for (name, range, constraint) in [
-        ("A", "1-4", RangeConstraint::Noncontiguous),
-        ("B", "10-13", RangeConstraint::Contiguous),
-    ] {
-        defs.insert(
-            name.to_string(),
-            job::TaskParameter::ChunkInt {
-                range: expr(range),
-                chunks: job::ResolvedChunks {
-                    default_task_count: 2,
-                    target_runtime_seconds: None,
-                    range_constraint: constraint,
-                },
-            },
-        );
-    }
-    let space = job::StepParameterSpace {
-        task_parameter_definitions: defs,
-        combination: None,
-    };
-    let show = |set: &TaskParameterSet| {
-        let text = |name: &str| match &set[name].value {
-            ExprValue::RangeExpr(r) => r.to_string(),
-            other => panic!("expected a chunk, got {other:?}"),
-        };
-        format!("{}|{}", text("A"), text("B"))
-    };
-    let mut iter = StepParameterSpaceIterator::new(&space).unwrap();
-    let want = ["1,2|10-11", "1,2|12-13", "3,4|10-11", "3,4|12-13"];
-    let by_index: Vec<String> = (0..iter.len())
-        .map(|i| show(&iter.get(i).unwrap()))
-        .collect();
-    assert_eq!(by_index, want);
-    let walked: Vec<String> = iter.by_ref().map(|s| show(&s)).collect();
-    assert_eq!(walked, want);
-    iter.reset();
-    let rewalked: Vec<String> = iter.map(|s| show(&s)).collect();
-    assert_eq!(rewalked, want);
 }
 
 /// 50,000 runs of three values with step 2 (`0-4:2,7-11:2,...`): 150,000

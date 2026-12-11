@@ -39,41 +39,6 @@ fn append_sub_error(msg: &mut String, err: &ExpressionError, is_last: bool) {
     }
 }
 
-/// Whether an error is (or contains, through compound sub-errors) a
-/// budget exceedance. `eval_speculative` uses this to decide whether an
-/// error may be absorbed, and `eval_attribute` and `eval_call` use it to
-/// decide whether an error may be rewritten. A value error may not
-/// matter at run time (the resolved test may select the other branch),
-/// but the memory and operations were spent in this evaluation either
-/// way, so a budget error must always propagate.
-///
-/// Deliberately coarse: when a *compound* error contains a budget
-/// exceedance among value sub-errors, the whole compound propagates
-/// unchanged rather than being trimmed to just the budget error — the
-/// caller sees the full diagnostic context of the failing branch.
-fn contains_budget_error(err: &ExpressionError) -> bool {
-    matches!(
-        err.kind(),
-        crate::error::ExpressionErrorKind::MemoryLimitExceeded { .. }
-            | crate::error::ExpressionErrorKind::OperationLimitExceeded { .. }
-    ) || err.sub_errors().iter().any(contains_budget_error)
-}
-
-/// Whether an error is (or contains, through compound sub-errors) a name
-/// that resolves nowhere: an undefined symbol, an unknown function, or a
-/// method or property that no type has. Whether a name exists does not
-/// depend on any value, so every
-/// run that evaluates the sub-expression fails on it; `eval_speculative`
-/// reports it rather than absorbing it, as it does a budget error.
-fn contains_name_error(err: &ExpressionError) -> bool {
-    matches!(
-        err.kind(),
-        crate::error::ExpressionErrorKind::UndefinedVariable { .. }
-            | crate::error::ExpressionErrorKind::UnknownFunction { .. }
-            | crate::error::ExpressionErrorKind::UnknownMember { .. }
-    ) || err.sub_errors().iter().any(contains_name_error)
-}
-
 /// Outcome of evaluating a sub-expression whose failure an enclosing
 /// construct may absorb (see [`Evaluator::eval_speculative`]).
 enum Speculative<T = ExprValue> {
@@ -198,11 +163,52 @@ fn unresolved_boolop_outcomes(
     passes
 }
 
+/// Whether `a` and `b` are the same value: of the same type, equal, and,
+/// for a float, written with the same text (2026-02 §1.3.4), element by
+/// element in a list. A conditional with an unknown condition whose
+/// branches give the same value has that value
+/// ([`Evaluator::eval_ifexp`]). Values of different types are never the
+/// same, so `1 if U else 1.0` stays unresolved. Paths compare by their
+/// text: every path an evaluation produces has the evaluator's path
+/// format, since a symbol of another format is rejected when it is read.
+/// Each element comparison is bounded by the lists the branches already
+/// built and charged for.
+fn identical(a: &ExprValue, b: &ExprValue) -> bool {
+    if a.expr_type() != b.expr_type() {
+        return false;
+    }
+    match (a, b) {
+        // `Float64` equality compares the value and the text it renders.
+        (ExprValue::Float(x), ExprValue::Float(y)) => x == y,
+        (ExprValue::ListFloat(x), ExprValue::ListFloat(y)) => x == y,
+        (ExprValue::ListList(x, _, _), ExprValue::ListList(y, _, _)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(ex, ey)| identical(ex, ey))
+        }
+        _ => a.equals(b),
+    }
+}
+
 /// Default memory limit: 100 million bytes.
 pub const DEFAULT_MEMORY_LIMIT: usize = 100_000_000; // 100 million bytes per spec
 
 /// Default operation limit: 10 million.
 pub const DEFAULT_OPERATION_LIMIT: usize = 10_000_000;
+
+/// Maximum number of distinct regex patterns that may be cached per evaluation.
+///
+/// When the cap is reached, new patterns are compiled but not cached — they
+/// still work, they just pay the compile cost each time.  Thirty-two entries
+/// is generous for any legitimate template (most use 1–3 distinct patterns)
+/// while bounding cache memory to at most 32 × `REGEX_SIZE_LIMIT` (32 MiB
+/// at the current 1 MiB limit).
+const MAX_REGEX_CACHE_ENTRIES: usize = 32;
+
+/// Per-regex compiled-program size limit passed to `RegexBuilder::size_limit`.
+/// Set to 1 MiB — the same default the `regex` crate uses.  The memory
+/// budget (not the per-regex limit) is the primary defense against cache
+/// growth; this limit exists only to reject adversarial NFA patterns that
+/// would consume excessive compile time.
+pub(crate) const REGEX_SIZE_LIMIT: usize = 1 << 20; // 1 MiB
 
 /// Result of expression evaluation.
 #[derive(Debug)]
@@ -270,10 +276,26 @@ pub struct Evaluator<'a> {
     /// address. Indexing that comprehension directly names it as the
     /// reason the list is always empty.
     absorbed_listcomp_failure: Option<(usize, ExpressionError)>,
+    /// Running total of estimated bytes consumed by `regex_cache` entries.
+    /// Charged to `current_memory` so the memory budget covers compiled regexes.
+    regex_cache_bytes: usize,
 }
 
 static EMPTY_KEYWORD_RENAMES: std::sync::LazyLock<std::collections::HashMap<String, String>> =
     std::sync::LazyLock::new(std::collections::HashMap::new);
+
+/// Whether an index or slice bound of type `t` may be an `int` in a run: an
+/// `int`, a type a run's value may make one (`any`, a type variable), or a
+/// union with such a member.
+fn index_can_be_int(t: &ExprType) -> bool {
+    let one = |t: &ExprType| {
+        *t == ExprType::INT
+            || t.code() == crate::types::TypeCode::Unresolved
+            || t.code() == crate::types::TypeCode::Any
+            || is_type_variable(t)
+    };
+    one(t) || (t.code() == crate::types::TypeCode::Union && t.params().iter().any(one))
+}
 
 impl<'a> Evaluator<'a> {
     /// Create a new evaluator with default settings.
@@ -303,6 +325,7 @@ impl<'a> Evaluator<'a> {
             target_type: None,
             regex_cache: std::collections::HashMap::new(),
             absorbed_listcomp_failure: None,
+            regex_cache_bytes: 0,
         }
     }
 
@@ -443,8 +466,7 @@ impl<'a> Evaluator<'a> {
                     // If coercion fails the value is gone, so it stays
                     // released.
                     self.release(&val);
-                    let coerced = val.coerce(tt, self.path_format).map_err(|msg| {
-                        let e = ExpressionError::new(msg);
+                    let coerced = val.coerce_keeping_kind(tt, self.path_format).map_err(|e| {
                         if let Some(src) = &self.expr_source {
                             e.with_node(src, node)
                         } else {
@@ -586,7 +608,7 @@ impl<'a> Evaluator<'a> {
 
     fn count_op(&mut self) -> Result<(), ExpressionError> {
         self.operation_count = self.operation_count.saturating_add(1);
-        if self.operation_count > self.operation_limit {
+        if over_budget(self.operation_count, self.operation_limit) {
             Err(ExpressionError::from_kind(
                 ExpressionErrorKind::OperationLimitExceeded {
                     count: self.operation_count,
@@ -666,15 +688,17 @@ impl<'a> Evaluator<'a> {
         self.track(result?)
     }
 
+    /// `node` builds the AST node the error is positioned on; it runs only
+    /// when the call fails, so a successful call does not clone the AST.
     fn dispatch_with_node(
         &mut self,
         name: &str,
         args: Vec<ExprValue>,
-        node: Option<&ast::Expr>,
+        node: impl FnOnce() -> ast::Expr,
     ) -> Result<ExprValue, ExpressionError> {
         self.dispatch_released(name, args).map_err(|e| {
-            if let (Some(src), Some(n)) = (self.expr_source, node) {
-                e.with_node(src, n)
+            if let Some(src) = self.expr_source {
+                e.with_node(src, &node())
             } else {
                 e
             }
@@ -715,13 +739,8 @@ impl<'a> Evaluator<'a> {
                 }
                 // Preserve original source text for passthrough (e.g., "1.5e3", "3.500")
                 let original = self.expr_source.as_ref().and_then(|src| {
-                    // AST offsets are relative to the parsed text; multi-line
-                    // sources were wrapped in "(...)" before parsing, shifting
-                    // every offset by 1 (same compensation as error.rs carets).
-                    let shift = usize::from(src.contains('\n'));
-                    let start = n.range.start().to_usize().checked_sub(shift)?;
-                    let end = n.range.end().to_usize().checked_sub(shift)?;
-                    let s = src.get(start..end)?;
+                    // AST offsets are byte offsets into the expression text.
+                    let s = src.get(n.range.start().to_usize()..n.range.end().to_usize())?;
                     // Don't preserve malformed forms like "3." or ".5" or
                     // underscore-containing. Requiring the slice to round-trip
                     // to the value is a backstop against any offset mismatch:
@@ -823,8 +842,9 @@ impl<'a> Evaluator<'a> {
             }
         }
         // Fall back: evaluate the value, then access the attribute via library.
-        // If the base evaluation fails (e.g., "Param" is a subtable not a value),
-        // and we had a dotted path, report the dotted path as undefined with suggestions.
+        // If the base is undefined (e.g., "Param" is a subtable, not a value)
+        // and we had a dotted path, report the dotted path as undefined with
+        // suggestions; any other base error is kept.
         //
         // Both fallback arms below replace the original error with a
         // friendlier one. A budget error is never replaced: the rewritten
@@ -836,7 +856,7 @@ impl<'a> Evaluator<'a> {
         // a misused member (`x.nam.name`) keeps its own error.
         let value = match self.eval_node(&a.value, None) {
             Ok(v) => v,
-            Err(e) if contains_budget_error(&e) => return Err(e),
+            Err(e) if e.contains_budget_error() => return Err(e),
             Err(e)
                 if dotted_path.is_some()
                     && matches!(e.kind(), ExpressionErrorKind::UndefinedVariable { .. }) =>
@@ -861,10 +881,10 @@ impl<'a> Evaluator<'a> {
         };
         let attr = a.attr.as_str();
         let prop_name = format!("__property_{attr}__");
-        let attr_node = ast::Expr::Attribute(a.clone());
-        match self.dispatch_with_node(&prop_name, vec![value.clone()], Some(&attr_node)) {
+        let attr_node = || ast::Expr::Attribute(a.clone());
+        match self.dispatch_with_node(&prop_name, vec![value.clone()], attr_node) {
             Ok(v) => Ok(v),
-            Err(e) if contains_budget_error(&e) => Err(e),
+            Err(e) if e.contains_budget_error() => Err(e),
             Err(_) => {
                 let src = self.expr_source.unwrap_or("");
                 let val_type = value.expr_type();
@@ -891,7 +911,7 @@ impl<'a> Evaluator<'a> {
                         } else {
                             ExpressionError::new(message)
                         };
-                        return Err(err.with_node(src, &attr_node));
+                        return Err(err.with_node(src, &attr_node()));
                     }
                 }
 
@@ -911,7 +931,7 @@ impl<'a> Evaluator<'a> {
                         return Err(ExpressionError::new(format!(
                             "'{attr}' property is not available for {val_type_str}. Available for: {}",
                             valid_types.join(", ")
-                        )).with_node(src, &attr_node));
+                        )).with_node(src, &attr_node()));
                     }
                 }
 
@@ -924,7 +944,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     ExpressionError::new(message)
                 };
-                Err(err.with_node(src, &attr_node))
+                Err(err.with_node(src, &attr_node()))
             }
         }
     }
@@ -935,11 +955,7 @@ impl<'a> Evaluator<'a> {
 
         let left = self.eval_node(&b.left, None)?;
         let right = self.eval_node(&b.right, None)?;
-        self.dispatch_with_node(
-            op_name,
-            vec![left, right],
-            Some(&ast::Expr::BinOp(b.clone())),
-        )
+        self.dispatch_with_node(op_name, vec![left, right], || ast::Expr::BinOp(b.clone()))
     }
 
     fn eval_unaryop(&mut self, u: &ast::ExprUnaryOp) -> Result<ExprValue, ExpressionError> {
@@ -969,7 +985,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         let operand = self.eval_node(&u.operand, None)?;
-        self.dispatch_with_node(op_name, vec![operand], Some(&ast::Expr::UnaryOp(u.clone())))
+        self.dispatch_with_node(op_name, vec![operand], || ast::Expr::UnaryOp(u.clone()))
     }
 
     /// `and` / `or`. EXPR semantics: `or` returns the first operand that
@@ -993,7 +1009,7 @@ impl<'a> Evaluator<'a> {
                         BoolOpOutcome::Typed(t) => t,
                     })
                     .collect();
-                self.track(ExprValue::unresolved(ExprType::union(types)))
+                self.track(ExprValue::unresolved(ExprType::union(types)?))
             }
         }
     }
@@ -1208,10 +1224,12 @@ impl<'a> Evaluator<'a> {
         let mut left = self.eval_node(first, None)?;
         // An unresolved operand still goes through dispatch: the library
         // matches the operand types against the operator's signatures and
-        // returns `unresolved[bool]` on success, so a comparison whose types
-        // can never match (`Param.Name in [1, 2]` with a STRING parameter,
-        // or `Param.Path < 1`) is refused at validation time rather than on
-        // the worker. Only the value is deferred, not the type check.
+        // returns `unresolved[bool]` on success, so a membership test whose
+        // types can never match (`Param.Name in [1, 2]` with a STRING
+        // parameter) is refused at validation time rather than on the
+        // worker. The ordering operators are `(T1, T2)`, so their cross-type
+        // refusal (`Param.Path < 1`) is still a run-time one (see
+        // specs/expr/function-library.md).
         let mut seen_unresolved = false;
         let last_index = c.ops.len().saturating_sub(1);
         for (index, (op, right_node)) in c.ops.iter().zip(comparators.iter()).enumerate() {
@@ -1316,6 +1334,10 @@ impl<'a> Evaluator<'a> {
                     err
                 });
             }
+            // Only a condition of type `bool` makes `c if U else c` give
+            // `c`: one of type `any` or a type variable may be no boolean,
+            // which a run rejects.
+            let test_is_bool = inner == ExprType::BOOL;
             self.release(&test);
             // Evaluate both branches speculatively. A budget error in
             // either propagates immediately. A value error is absorbed,
@@ -1352,6 +1374,20 @@ impl<'a> Evaluator<'a> {
                     self.release(&o);
                     self.track(ExprValue::unresolved(t))
                 }
+                // Both branches give the same known value, which is then
+                // the result whichever branch a run takes (2026-02
+                // "Conditional Expressions with Unknown Conditions"):
+                // `c if U else c` is `c` for an `unresolved[bool]` `U`. The
+                // value is kept, so the other branch's is released.
+                (Speculative::Value(b), Speculative::Value(o))
+                    if test_is_bool
+                        && !b.is_unresolved()
+                        && !o.is_unresolved()
+                        && identical(&b, &o) =>
+                {
+                    self.release(&o);
+                    Ok(b)
+                }
                 (Speculative::Value(b), Speculative::Value(o)) => {
                     let bt = unwrap_unresolved(&b.expr_type());
                     let ot = unwrap_unresolved(&o.expr_type());
@@ -1360,7 +1396,7 @@ impl<'a> Evaluator<'a> {
                     if bt == ot {
                         self.track(ExprValue::unresolved(bt))
                     } else {
-                        self.track(ExprValue::unresolved(ExprType::union(vec![bt, ot])))
+                        self.track(ExprValue::unresolved(ExprType::union(vec![bt, ot])?))
                     }
                 }
             }
@@ -1470,7 +1506,12 @@ impl<'a> Evaluator<'a> {
                 match types.len() {
                     0 => None,
                     1 => Some(types.pop().unwrap()),
-                    _ => Some(ExprType::union(types)),
+                    // Each candidate is a parameter of a signature, so at
+                    // most a level below the limit, and the union of them
+                    // (flattened) is within it. `ok()` keeps this hint
+                    // total; a failure would only leave the position
+                    // unconstrained.
+                    _ => ExprType::union(types).ok(),
                 }
             })
             .collect()
@@ -1559,7 +1600,7 @@ impl<'a> Evaluator<'a> {
                     // budget error with a value error that an enclosing
                     // `eval_speculative` could absorb.
                     if is_method_call
-                        && !contains_budget_error(&e)
+                        && !e.contains_budget_error()
                         && !lib
                             .get_signatures(&format!("__property_{name}__"))
                             .is_empty()
@@ -1647,20 +1688,20 @@ impl<'a> Evaluator<'a> {
         if let Some(ref elem_t) = list_elem_target {
             let coerced: Result<Vec<ExprValue>, _> = elements
                 .into_iter()
-                .map(|e| {
-                    e.coerce(elem_t, self.path_format)
-                        .map_err(ExpressionError::new)
-                })
+                .map(|e| e.coerce_keeping_kind(elem_t, self.path_format))
                 .collect();
             let list = ExprValue::make_list_checked(self, coerced?, elem_t.clone())?;
             return self.track(list);
         }
         // Check type consistency with the shared list-element join, the
         // same one `make_list` and the unresolved hoisting use.
-        if crate::types::join_list_element_types(elements.iter().map(ExprValue::expr_type)).is_err()
-        {
-            let types: Vec<ExprType> = elements.iter().map(ExprValue::expr_type).collect();
-            return Err(incompatible_list_types_error(&types));
+        match crate::types::join_list_element_types(elements.iter().map(ExprValue::expr_type)) {
+            Ok(_) => {}
+            Err(crate::types::ListJoinError::Conflict(..)) => {
+                let types: Vec<ExprType> = elements.iter().map(ExprValue::expr_type).collect();
+                return Err(incompatible_list_types_error(&types));
+            }
+            Err(crate::types::ListJoinError::TooDeep(e)) => return Err(e),
         }
         let elem_type = if elements.is_empty() {
             ExprType::NULLTYPE
@@ -1671,6 +1712,84 @@ impl<'a> Evaluator<'a> {
         self.track(list)
     }
 
+    /// Refuse `value[...]` when no `__getitem__` signature takes the
+    /// receiver as it is. The receiver of a subscript or a slice is not
+    /// implicitly coerced (2026-02 Expression Language §2.1.7 and §2.1.8
+    /// define `__getitem__` for `list`, `range_expr` and `string`, and §1.3.8
+    /// says a `path` takes neither; a number or a `bool` does not become a
+    /// `string` to reach one), as the receiver of a method call is not
+    /// (§1.2.4). The decision is the library's: the receiver's type is
+    /// matched against the first parameter of its `__getitem__` signatures
+    /// of the call's arity (`args`: the receiver, then the index or the three
+    /// bounds), with the signatures' own index types and without coercion
+    /// (`FunctionLibrary::subscript_takes_receiver`). Deciding at the type
+    /// gives a concrete receiver and an unresolved one of the same type the
+    /// same decision, so `openjd check` refuses what a run would. (A concrete
+    /// list, string or range_expr is left to the dispatch, so with a library
+    /// that lacks an arity, the dispatch's message names the same type:
+    /// `Cannot subscript type string`.) It runs after
+    /// the checks of the index and bounds themselves (an undefined name, a
+    /// zero step, an index that cannot be an integer), so those come first,
+    /// for every receiver. The index and bounds are then checked by the
+    /// dispatch itself, with their usual coercions. Only signatures are
+    /// matched; no return type is built, so this cannot fail on a type that
+    /// is too deep.
+    ///
+    /// A union receiver passes when one of its members does, and the result
+    /// is then typed from those members only: the returned `Some` is the
+    /// receiver narrowed to them, so `X[0]` with `X` a `path | list[int]` is
+    /// `int`, not the `int | string` a coerced `path` member would add. A
+    /// dispatch error after narrowing names the narrowed receiver (`Cannot
+    /// subscript type list[int] with index of type string` for `X['a']`),
+    /// the member whose signature the index fails. An
+    /// `any` receiver passes because the signatures' type variables match
+    /// it. A concrete list, string or range_expr is not checked here: the
+    /// dispatch decides it by the same signatures.
+    ///
+    /// The message is the one a run gives, built by
+    /// `FunctionLibrary::subscript_error_message` for both: `Cannot
+    /// subscript type int`, naming the receiver's type as written. On
+    /// refusal the operands are released, as a failed dispatch releases them.
+    fn check_subscript_receiver(
+        &mut self,
+        args: &[&ExprValue],
+    ) -> Result<Option<ExprValue>, ExpressionError> {
+        let value = args[0];
+        if value.is_list() || matches!(value, ExprValue::String(_) | ExprValue::RangeExpr(_)) {
+            return Ok(None);
+        }
+        let receiver = unwrap_unresolved(&value.expr_type());
+        let members = if receiver.code() == crate::types::TypeCode::Union {
+            receiver.params().to_vec()
+        } else {
+            vec![receiver.clone()]
+        };
+        let subscriptable =
+            |form: &ExprType| self.library.subscript_takes_receiver(form, args.len());
+        let passing: Vec<ExprType> = members
+            .iter()
+            .filter(|m| subscriptable(m))
+            .cloned()
+            .collect();
+        if passing.len() == members.len() {
+            return Ok(None);
+        }
+        if !passing.is_empty() {
+            let narrowed = ExprValue::unresolved(ExprType::union(passing)?);
+            self.release(value);
+            return self.track(narrowed).map(Some);
+        }
+        let types: Vec<ExprType> = args
+            .iter()
+            .map(|a| unwrap_unresolved(&a.expr_type()))
+            .collect();
+        let message = self.library.subscript_error_message(&types);
+        for operand in args {
+            self.release(operand);
+        }
+        Err(ExpressionError::new(message))
+    }
+
     fn eval_subscript(&mut self, s: &ast::ExprSubscript) -> Result<ExprValue, ExpressionError> {
         self.count_op()?;
         // RFC 0005: the receiver and the index/slice bounds evaluate
@@ -1678,13 +1797,6 @@ impl<'a> Evaluator<'a> {
         // *result* (`[10, 20, 30][0]` with an `int` target must not try
         // to coerce the `list[int]` receiver or the index to int).
         let value = self.eval_node(&s.value, None)?;
-
-        // Reject subscript on path type
-        if matches!(&value, ExprValue::Path { .. }) {
-            return Err(ExpressionError::new(
-                "Cannot subscript type path".to_string(),
-            ));
-        }
 
         // Handle slice syntax: value[start:stop:step]
         if let ast::Expr::Slice(sl) = &*s.slice {
@@ -1709,27 +1821,37 @@ impl<'a> Evaluator<'a> {
             if let ExprValue::Int(0) = &step {
                 return Err(ExpressionError::new("Slice step cannot be zero"));
             }
+            let value = match self.check_subscript_receiver(&[&value, &start, &stop, &step])? {
+                Some(narrowed) => narrowed,
+                None => value,
+            };
 
-            // When the result is a type-only `Unresolved`, the operands
-            // are discarded. Release them before tracking the result;
-            // this is a success path, so nothing else would reset the
-            // memory tracking.
-            let unresolved_result = if value.is_unresolved() {
-                let inner = unwrap_unresolved(&value.expr_type());
-                Some(match inner.list_element_type() {
-                    Some(elem) => ExprValue::unresolved(ExprType::list(elem.clone())),
-                    None => ExprValue::unresolved(inner),
-                })
-            } else if start.is_unresolved() || stop.is_unresolved() || step.is_unresolved() {
-                // Any unresolved bound makes the result unresolved.
-                if value.is_list() {
-                    let elem_type = value.list_elem_type().unwrap();
-                    Some(ExprValue::unresolved(ExprType::list(elem_type.clone())))
-                } else if matches!(&value, ExprValue::String(_)) {
-                    Some(ExprValue::unresolved(ExprType::STRING))
-                } else {
-                    None
-                }
+            // An unresolved bound with a concrete list or string receiver
+            // gives the receiver's own type: a slice of a `list[T]` is a
+            // `list[T]` whichever bounds a run has. The operands are
+            // discarded, so they are released before the result is
+            // tracked; this is a success path, so nothing else would reset
+            // the memory tracking. An unresolved receiver, and a concrete
+            // `range_expr` with an unresolved bound, are typed by the
+            // library's `__getitem__` signatures below, as a single index
+            // is, so `r[::-1]` of an unresolved `range_expr` is
+            // `range_expr | list[int]`, as a run gives.
+            let bound_unresolved =
+                start.is_unresolved() || stop.is_unresolved() || step.is_unresolved();
+            // Only bounds a run may pass take the shortcut: `[1, 2][0:Y]`
+            // with `Y` a `string` goes to the dispatch, which refuses it as a
+            // run with `Y = 'a'` does.
+            let bounds_fit = [&start, &stop, &step].iter().all(|b| {
+                let t = unwrap_unresolved(&b.expr_type());
+                t == ExprType::NULLTYPE || index_can_be_int(&t)
+            });
+            let unresolved_result = if value.is_unresolved() || !bound_unresolved || !bounds_fit {
+                None
+            } else if value.is_list() {
+                let elem_type = value.list_elem_type().unwrap();
+                Some(ExprValue::unresolved(ExprType::list(elem_type.clone())?))
+            } else if matches!(&value, ExprValue::String(_)) {
+                Some(ExprValue::unresolved(ExprType::STRING))
             } else {
                 None
             };
@@ -1741,12 +1863,9 @@ impl<'a> Evaluator<'a> {
             }
 
             // Dispatch 4-arg __getitem__ through the library
-            let node = ast::Expr::Subscript(s.clone());
-            return self.dispatch_with_node(
-                "__getitem__",
-                vec![value, start, stop, step],
-                Some(&node),
-            );
+            return self.dispatch_with_node("__getitem__", vec![value, start, stop, step], || {
+                ast::Expr::Subscript(s.clone())
+            });
         }
 
         let slice = self.eval_node(&s.slice, None)?;
@@ -1756,17 +1875,26 @@ impl<'a> Evaluator<'a> {
             let inner = unwrap_unresolved(&slice.expr_type());
             // An integer, or a type a run's value may make one: `any`, a
             // type variable, or a union with such a member.
-            let can_be_int = |t: &ExprType| {
-                *t == ExprType::INT
-                    || t.code() == crate::types::TypeCode::Unresolved
-                    || t.code() == crate::types::TypeCode::Any
-                    || is_type_variable(t)
-            };
-            let index_ok = can_be_int(&inner)
-                || (inner.code() == crate::types::TypeCode::Union
-                    && inner.params().iter().any(can_be_int));
-            if !index_ok {
-                let mut err = ExpressionError::new("Index must be an integer");
+            if !index_can_be_int(&inner) {
+                // The message a run gives for a value of this type. A union
+                // receiver is named by its members that take a subscript,
+                // the ones a run's value could reach the index with.
+                let mut receiver = unwrap_unresolved(&value.expr_type());
+                if receiver.code() == crate::types::TypeCode::Union {
+                    let takes: Vec<ExprType> = receiver
+                        .params()
+                        .iter()
+                        .filter(|m| self.library.subscript_takes_receiver(m, 2))
+                        .cloned()
+                        .collect();
+                    if !takes.is_empty() {
+                        receiver = ExprType::union(takes)?;
+                    }
+                }
+                let mut err = ExpressionError::new(
+                    self.library
+                        .subscript_error_message(&[receiver, inner.clone()]),
+                );
                 if let Some(src) = self.expr_source {
                     use ruff_text_size::Ranged;
                     let start = s.value.range().start().to_usize();
@@ -1777,17 +1905,23 @@ impl<'a> Evaluator<'a> {
                 return Err(err);
             }
         }
+        // Decided on the receiver as written, before a union is narrowed to
+        // its subscriptable members: `int | list[nulltype]` is not always
+        // the empty list, though its only subscriptable member is.
+        let empty_list = ExprType::fixed(ExprType::list(ExprType::NULLTYPE));
+        let receiver_always_empty =
+            crate::types::list_forms(&unwrap_unresolved(&value.expr_type()))?
+                .iter()
+                .all(|f| *f == empty_list);
+        let value = match self.check_subscript_receiver(&[&value, &slice])? {
+            Some(narrowed) => narrowed,
+            None => value,
+        };
 
         // Single-index access: dispatch through library
-        let receiver_always_empty =
-            crate::types::list_forms(&unwrap_unresolved(&value.expr_type()))
-                .iter()
-                .all(|f| *f == ExprType::list(ExprType::NULLTYPE));
-        let result = self.dispatch_with_node(
-            "__getitem__",
-            vec![value, slice],
-            Some(&ast::Expr::Subscript(s.clone())),
-        )?;
+        let result = self.dispatch_with_node("__getitem__", vec![value, slice], || {
+            ast::Expr::Subscript(s.clone())
+        })?;
         // Typed `noreturn` with a receiver every form of which is the empty
         // list (`__getitem__(list[nulltype], int)`): indexing it fails on
         // every run. Report it here, where it happens, rather than as a
@@ -1795,7 +1929,9 @@ impl<'a> Evaluator<'a> {
         // into a concrete empty list fails in dispatch with the list's
         // length.) A comprehension that is always empty because a run that
         // keeps an element fails says how.
-        if receiver_always_empty && result.expr_type() == ExprType::unresolved(ExprType::NORETURN) {
+        if receiver_always_empty
+            && result.expr_type() == ExprType::fixed(ExprType::unresolved(ExprType::NORETURN))
+        {
             let cause = match (s.value.as_ref(), &self.absorbed_listcomp_failure) {
                 (ast::Expr::ListComp(lc), Some((id, e)))
                     if *id == std::ptr::from_ref(lc) as usize =>
@@ -1837,6 +1973,7 @@ impl<'a> Evaluator<'a> {
             target_type: None,
             regex_cache: std::collections::HashMap::new(),
             absorbed_listcomp_failure: None,
+            regex_cache_bytes: 0,
         }
     }
 
@@ -1855,10 +1992,49 @@ impl<'a> Evaluator<'a> {
     /// forward: the enclosing construct keeps evaluating on this
     /// evaluator, and a stale footprint would charge every later
     /// allocation for memory that is not live.
-    fn absorb_spend_and_reset(&mut self, child: &Evaluator, baseline: usize) {
+    ///
+    /// The regex cache lent to the child by [`Self::lend_regex_cache`]
+    /// comes back here too, with its byte charge, *before* the reset:
+    /// the cache outlives the iteration, so its charge must as well.
+    /// `baseline` comes from [`Self::footprint_baseline`] (net of the
+    /// regex charge), and [`Self::reset_footprint`] adds back the
+    /// charge as it stands now — entries the child cached stay charged
+    /// exactly once, and entries cached before the baseline are not
+    /// counted twice.
+    fn absorb_spend_and_reset(&mut self, child: &mut Evaluator, baseline: usize) {
         self.peak_memory = child.peak_memory;
         self.operation_count = child.operation_count;
-        self.current_memory = baseline;
+        self.regex_cache = std::mem::take(&mut child.regex_cache);
+        self.regex_cache_bytes = std::mem::take(&mut child.regex_cache_bytes);
+        self.reset_footprint(baseline);
+    }
+
+    /// Move the regex cache, and the bytes it charges, into `child` for
+    /// the duration of a comprehension scope. The child's
+    /// `current_memory` (copied from this evaluator) already includes
+    /// that charge, so the two move together and the child's own resets
+    /// keep it. Every exit hands both back through
+    /// [`Self::absorb_spend_and_reset`].
+    fn lend_regex_cache(&mut self, child: &mut Evaluator) {
+        child.regex_cache = std::mem::take(&mut self.regex_cache);
+        child.regex_cache_bytes = std::mem::take(&mut self.regex_cache_bytes);
+    }
+
+    /// The live footprint net of the regex cache's charge, for a later
+    /// [`Self::reset_footprint`]. Footprint resets drop transient
+    /// values, but the regex cache is cumulative for the whole
+    /// evaluation: an entry cached after the baseline was captured is
+    /// still resident after the reset, so resetting to a raw
+    /// `current_memory` snapshot would silently uncharge it (and later
+    /// cache hits are free), letting the cache grow past the budget.
+    fn footprint_baseline(&self) -> usize {
+        self.current_memory.saturating_sub(self.regex_cache_bytes)
+    }
+
+    /// Reset the live footprint to a [`Self::footprint_baseline`] plus
+    /// the regex cache's current charge.
+    fn reset_footprint(&mut self, baseline: usize) {
+        self.current_memory = baseline.saturating_add(self.regex_cache_bytes);
     }
 
     /// Evaluate `node` where the caller may absorb a failure: the
@@ -1872,10 +2048,11 @@ impl<'a> Evaluator<'a> {
     /// - A budget error (`MemoryLimitExceeded` / `OperationLimitExceeded`,
     ///   directly or inside a compound error's sub-errors) is returned as
     ///   `Err`. The memory and operations were spent regardless of what
-    ///   a runtime would skip.
+    ///   a runtime would skip. So is `TypeTooDeep`: the sub-expression has
+    ///   no type to absorb.
     /// - A name that resolves nowhere (an undefined symbol, an unknown
     ///   function, or a method or property that no type has;
-    ///   [`contains_name_error`]) is returned as `Err`
+    ///   [`ExpressionError::is_independent_of_values`]) is returned as `Err`
     ///   too: it does not depend on any value, so every run that evaluates
     ///   the sub-expression fails on it.
     /// - Any other value error is returned as `Absorbed`, and the live footprint
@@ -1902,12 +2079,12 @@ impl<'a> Evaluator<'a> {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, ExpressionError>,
     ) -> Result<Speculative<T>, ExpressionError> {
-        let baseline = self.current_memory;
+        let baseline = self.footprint_baseline();
         match f(self) {
             Ok(v) => Ok(Speculative::Value(v)),
-            Err(e) if contains_budget_error(&e) || contains_name_error(&e) => Err(e),
+            Err(e) if e.is_independent_of_values() => Err(e),
             Err(e) => {
-                self.current_memory = baseline;
+                self.reset_footprint(baseline);
                 Ok(Speculative::Absorbed(e))
             }
         }
@@ -1942,20 +2119,21 @@ impl<'a> Evaluator<'a> {
         // Nothing the child tracks survives this function: the loop
         // variable is a placeholder and the filter/body values are
         // evaluated only for their types. Every exit resets to here.
-        let memory_baseline = self.current_memory;
+        let memory_baseline = self.footprint_baseline();
         let mut tmp = crate::symbol_table::SymbolTable::new();
         tmp.set(var_name, ExprValue::unresolved(elem_type))
             .map_err(|e| ExpressionError::new(e.to_string()))?;
         let mut combined: Vec<&SymbolTable> = self.symtabs.to_vec();
         combined.push(&tmp);
         let mut child = self.child_evaluator(&combined);
+        self.lend_regex_cache(&mut child);
         let body_type = child.speculate(|c| c.listcomp_body_type(lc, if_clause));
-        self.absorb_spend_and_reset(&child, memory_baseline);
+        self.absorb_spend_and_reset(&mut child, memory_baseline);
         let list_type = match body_type? {
-            Speculative::Value(t) => crate::types::comprehension_list_type(&t),
+            Speculative::Value(t) => crate::types::comprehension_list_type(&t)?,
             Speculative::Absorbed(e) => {
                 self.absorbed_listcomp_failure = Some((std::ptr::from_ref(lc) as usize, e));
-                ExprType::list(ExprType::NULLTYPE)
+                ExprType::fixed(ExprType::list(ExprType::NULLTYPE))
             }
         };
         self.track(ExprValue::unresolved(list_type))
@@ -1984,7 +2162,10 @@ impl<'a> Evaluator<'a> {
     /// filter-unresolved) `iterable` ([`crate::types::comprehension_var`]).
     /// A type that cannot be iterated binds `any` there (2026-02 §1.3.7); a
     /// concrete iterable that cannot be iterated fails in `eval_listcomp`.
-    fn comprehension_var_of(&self, iterable: &ExprValue) -> crate::types::ComprehensionVar {
+    fn comprehension_var_of(
+        &self,
+        iterable: &ExprValue,
+    ) -> Result<crate::types::ComprehensionVar, ExpressionError> {
         crate::types::comprehension_var(&iterable.expr_type())
     }
 
@@ -2038,7 +2219,7 @@ impl<'a> Evaluator<'a> {
         // per-iteration baseline captured inside the loop still includes
         // the iterable; the success path releases it explicitly after
         // the loop.)
-        let comprehension_baseline = self.current_memory;
+        let comprehension_baseline = self.footprint_baseline();
         let iterable = self.eval_node(&gen.iter, None)?;
         let var_name = match &gen.target {
             ast::Expr::Name(n) => n.id.to_string(),
@@ -2049,14 +2230,16 @@ impl<'a> Evaluator<'a> {
         // the comprehension as a whole is unknown. The iterable is
         // consumed here like everywhere else below.
         if iterable.is_unresolved() {
-            self.current_memory = comprehension_baseline;
-            return match self.comprehension_var_of(&iterable) {
+            self.reset_footprint(comprehension_baseline);
+            return match self.comprehension_var_of(&iterable)? {
                 crate::types::ComprehensionVar::Typed(elem_type) => {
                     self.eval_listcomp_unresolved(lc, gen.ifs.first(), &var_name, elem_type)
                 }
                 // The iterable can only be `[]`: the body never runs and
                 // is not type-checked (§1.3.7).
-                _ => self.track(ExprValue::unresolved(ExprType::list(ExprType::NULLTYPE))),
+                _ => self.track(ExprValue::unresolved(ExprType::fixed(ExprType::list(
+                    ExprType::NULLTYPE,
+                )))),
             };
         }
 
@@ -2075,7 +2258,7 @@ impl<'a> Evaluator<'a> {
             } else {
                 // A type error an enclosing construct may absorb — the
                 // iterable's charge must not outlive the comprehension.
-                self.current_memory = comprehension_baseline;
+                self.reset_footprint(comprehension_baseline);
                 return Err(ExpressionError::type_error(format!(
                     "Cannot iterate over {}",
                     iterable.expr_type()
@@ -2098,14 +2281,14 @@ impl<'a> Evaluator<'a> {
         let mut filter_unresolved = false;
         for item in iter {
             self.count_op()?;
-            let memory_baseline = self.current_memory;
+            let memory_baseline = self.footprint_baseline();
             let mut tmp = crate::symbol_table::SymbolTable::new();
             tmp.set(&var_name, item)
                 .map_err(|e| ExpressionError::new(e.to_string()))?;
             let mut combined = base_symtabs.clone();
             combined.push(&tmp);
             let mut child = self.child_evaluator(&combined);
-            child.regex_cache = std::mem::take(&mut self.regex_cache);
+            self.lend_regex_cache(&mut child);
             let mut include = true;
             if let Some(if_clause) = gen.ifs.first() {
                 let cond = match child.evaluate(if_clause) {
@@ -2116,8 +2299,7 @@ impl<'a> Evaluator<'a> {
                         // with it (see `absorb_spend_and_reset`), and so
                         // is the iterable — the comprehension is
                         // abandoned. The regex cache comes back.
-                        self.absorb_spend_and_reset(&child, comprehension_baseline);
-                        self.regex_cache = child.regex_cache;
+                        self.absorb_spend_and_reset(&mut child, comprehension_baseline);
                         return Err(e);
                     }
                 };
@@ -2134,13 +2316,11 @@ impl<'a> Evaluator<'a> {
                     // whole decides its result, and evaluating them would
                     // cost what a run that short-circuits the filter does
                     // not.
-                    self.absorb_spend_and_reset(&child, memory_baseline);
-                    self.regex_cache = child.regex_cache;
+                    self.absorb_spend_and_reset(&mut child, memory_baseline);
                     filter_unresolved = true;
                     break;
                 } else {
-                    self.absorb_spend_and_reset(&child, comprehension_baseline);
-                    self.regex_cache = child.regex_cache;
+                    self.absorb_spend_and_reset(&mut child, comprehension_baseline);
                     let err = ExpressionError::new(format!(
                         "List comprehension filter must be a boolean, got {}",
                         unwrap_unresolved(&cond.expr_type())
@@ -2156,8 +2336,7 @@ impl<'a> Evaluator<'a> {
                 match child.eval_node(&lc.elt, elem_target.as_ref()) {
                     Ok(v) => Some(v),
                     Err(e) => {
-                        self.absorb_spend_and_reset(&child, comprehension_baseline);
-                        self.regex_cache = child.regex_cache;
+                        self.absorb_spend_and_reset(&mut child, comprehension_baseline);
                         return Err(e);
                     }
                 }
@@ -2174,15 +2353,14 @@ impl<'a> Evaluator<'a> {
             // iteration, and the element about to be pushed is charged
             // once, by BudgetedVec's pre-check, not again through the
             // child's footprint.
-            self.absorb_spend_and_reset(&child, memory_baseline);
-            self.regex_cache = child.regex_cache;
+            self.absorb_spend_and_reset(&mut child, memory_baseline);
             if let Some(elt) = elt {
                 if let Err(e) = result.push(self, elt) {
                     // Only a budget exceedance can land here, which no
                     // enclosing construct absorbs — but the exit drops
                     // the iterable like every other, so account for it
                     // the same way.
-                    self.current_memory = comprehension_baseline;
+                    self.reset_footprint(comprehension_baseline);
                     return Err(e);
                 }
             }
@@ -2199,14 +2377,16 @@ impl<'a> Evaluator<'a> {
             // runtime filter may exclude could raise a spurious value
             // error (e.g. `[1 // f for f in [0, 1] if f > Task.Param.N]`
             // must not divide by zero here).
-            return match self.comprehension_var_of(&iterable) {
+            return match self.comprehension_var_of(&iterable)? {
                 crate::types::ComprehensionVar::Typed(elem_type) => {
                     self.eval_listcomp_unresolved(lc, gen.ifs.first(), &var_name, elem_type)
                 }
                 // `EmptyOnly` cannot happen here: an element reached the
                 // filter, so the iterable is not empty-only. The arm keeps
                 // the match total without a panic.
-                _ => self.track(ExprValue::unresolved(ExprType::list(ExprType::NULLTYPE))),
+                _ => self.track(ExprValue::unresolved(ExprType::fixed(ExprType::list(
+                    ExprType::NULLTYPE,
+                )))),
             };
         }
         let result = result.into_vec();
@@ -2256,6 +2436,23 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+/// Whether a saturating budget counter at `value` is over `limit`.
+///
+/// The operation counter and the projected memory saturate at
+/// `usize::MAX` rather than wrap, so a counter at `usize::MAX` may stand
+/// for a larger true count: on a 32-bit target (wasm32) a range charge of
+/// 2^32 or more saturates there. Such a counter is treated as over every
+/// limit, `usize::MAX` included, so the largest limit a caller can set on
+/// a 32-bit target still rejects a charge that a 64-bit target counts
+/// exactly and rejects. A true count of exactly `usize::MAX` is rejected
+/// too, and reported as "at least", which splits the targets at that one
+/// count: on a 32-bit target `sum(range_expr('1-4294967293'))` charges
+/// exactly 4294967295 and is rejected under a limit of 4294967295, while a
+/// 64-bit target accepts it under the same limit.
+pub(crate) fn over_budget(value: usize, limit: usize) -> bool {
+    value > limit || value == usize::MAX
+}
+
 /// Try to build a dotted name from an attribute chain.
 /// Applies keyword renames to restore original names.
 impl<'a> crate::function_library::EvalContext for Evaluator<'a> {
@@ -2264,7 +2461,7 @@ impl<'a> crate::function_library::EvalContext for Evaluator<'a> {
     }
     fn count_op(&mut self) -> Result<(), ExpressionError> {
         self.operation_count = self.operation_count.saturating_add(1);
-        if self.operation_count > self.operation_limit {
+        if over_budget(self.operation_count, self.operation_limit) {
             Err(ExpressionError::from_kind(
                 ExpressionErrorKind::OperationLimitExceeded {
                     count: self.operation_count,
@@ -2277,7 +2474,7 @@ impl<'a> crate::function_library::EvalContext for Evaluator<'a> {
     }
     fn count_ops(&mut self, n: usize) -> Result<(), ExpressionError> {
         self.operation_count = self.operation_count.saturating_add(n);
-        if self.operation_count > self.operation_limit {
+        if over_budget(self.operation_count, self.operation_limit) {
             Err(ExpressionError::from_kind(
                 ExpressionErrorKind::OperationLimitExceeded {
                     count: self.operation_count,
@@ -2291,7 +2488,7 @@ impl<'a> crate::function_library::EvalContext for Evaluator<'a> {
     fn count_string_ops(&mut self, len: usize) -> Result<(), ExpressionError> {
         let ops = len.div_ceil(256);
         self.operation_count = self.operation_count.saturating_add(ops);
-        if self.operation_count > self.operation_limit {
+        if over_budget(self.operation_count, self.operation_limit) {
             Err(ExpressionError::from_kind(
                 ExpressionErrorKind::OperationLimitExceeded {
                     count: self.operation_count,
@@ -2304,7 +2501,7 @@ impl<'a> crate::function_library::EvalContext for Evaluator<'a> {
     }
     fn check_memory(&self, bytes: usize) -> Result<(), ExpressionError> {
         let projected = self.current_memory.saturating_add(bytes);
-        if projected > self.memory_limit {
+        if over_budget(projected, self.memory_limit) {
             Err(ExpressionError::from_kind(
                 ExpressionErrorKind::MemoryLimitExceeded {
                     used: projected,
@@ -2319,11 +2516,46 @@ impl<'a> crate::function_library::EvalContext for Evaluator<'a> {
         if let Some(re) = self.regex_cache.get(pattern) {
             return Ok(re.clone());
         }
+
+        // Charge operations proportional to pattern length before compiling.
+        // Regex compilation is orders of magnitude more expensive per op than
+        // a cheap AST step; charging len(pattern) operations brings the cost
+        // into line with the operation budget's intent.
+        self.count_ops(pattern.len().max(1))?;
+
         let re = regex::RegexBuilder::new(pattern)
-            .size_limit(1 << 20)
+            .size_limit(REGEX_SIZE_LIMIT)
             .build()
             .map_err(|e| ExpressionError::new(format!("Invalid regex: {e}")))?;
-        self.regex_cache.insert(pattern.to_string(), re.clone());
+
+        // Only charge the memory budget when the regex will actually be
+        // retained in the cache.  Past the cap, the regex is compiled,
+        // used for this call, and dropped — no persistent memory cost, so
+        // charging it would make `current_memory` diverge from real memory.
+        // The transient compile cost is already bounded by the op charge.
+        //
+        // `regex::Regex` does not expose its compiled size, so use the
+        // configured `REGEX_SIZE_LIMIT` as the conservative per-entry charge
+        // — the same "deliberately broad ceiling" pattern used by the
+        // `repr_*` preflight (`MAX_ESCAPE_EXPANSION`).  This bounds total
+        // cache memory to at most MAX_REGEX_CACHE_ENTRIES × REGEX_SIZE_LIMIT.
+        //
+        // When the entry's charge would not fit the memory budget, fall
+        // back to the same uncached path: the regex is not retained, so
+        // memory stays bounded, and evaluations with a memory limit below
+        // one entry keep working. `check_memory` only projects the charge,
+        // so nothing is charged (current or peak) on the fallback.
+        let entry_cost = REGEX_SIZE_LIMIT.saturating_add(pattern.len());
+        if self.regex_cache.len() < MAX_REGEX_CACHE_ENTRIES && self.check_memory(entry_cost).is_ok()
+        {
+            self.current_memory = self.current_memory.saturating_add(entry_cost);
+            if self.current_memory > self.peak_memory {
+                self.peak_memory = self.current_memory;
+            }
+            self.regex_cache_bytes = self.regex_cache_bytes.saturating_add(entry_cost);
+            self.regex_cache.insert(pattern.to_string(), re.clone());
+        }
+
         Ok(re)
     }
 }
@@ -2402,25 +2634,26 @@ fn unresolved_list_from_elements(
     // run. Report it with the caller's run-time error: list literals say
     // "null is not allowed in list literals", comprehensions report
     // `ExprValue::make_list`'s "Cannot create list from null elements".
-    if elements.iter().any(|e| {
-        matches!(e, ExprValue::Null)
-            || crate::types::list_element_contribution(&unwrap_unresolved(&e.expr_type())).is_none()
-    }) {
-        return Err(null_error());
-    }
     // Each element as the type it contributes to a built list (`int?`
     // contributes `int`), so the error names the types that conflict.
-    let types: Vec<ExprType> = elements
-        .iter()
-        .map(|e| {
-            let t = unwrap_unresolved(&e.expr_type());
-            crate::types::list_element_contribution(&t).unwrap_or(t)
-        })
-        .collect();
-    let elem_type = crate::types::join_list_element_types(types.iter().cloned())
-        .map_err(|_| incompatible_list_types_error(&types))?
-        .unwrap_or(ExprType::NULLTYPE);
-    Ok(ExprValue::unresolved(ExprType::list(elem_type)))
+    let mut types: Vec<ExprType> = Vec::with_capacity(elements.len());
+    for e in elements {
+        let t = unwrap_unresolved(&e.expr_type());
+        match crate::types::list_element_contribution(&t)? {
+            Some(c) => types.push(c),
+            // A concrete `null` has type `nulltype`, which contributes
+            // nothing.
+            None => return Err(null_error()),
+        }
+    }
+    let elem_type = match crate::types::join_list_element_types(types.iter().cloned()) {
+        Ok(t) => t.unwrap_or(ExprType::NULLTYPE),
+        Err(crate::types::ListJoinError::Conflict(..)) => {
+            return Err(incompatible_list_types_error(&types))
+        }
+        Err(crate::types::ListJoinError::TooDeep(e)) => return Err(e),
+    };
+    Ok(ExprValue::unresolved(ExprType::list(elem_type)?))
 }
 
 /// The "List literal contains incompatible types" error, listing each
@@ -2472,6 +2705,17 @@ fn build_dotted_name_from_attr(a: &ast::ExprAttribute) -> Option<String> {
     Some(parts.join("."))
 }
 
+/// Map each placeholder attribute in a dotted path back to the keyword it
+/// replaced (`Param.af` back to `Param.if`).
+///
+/// Whole segments are matched, never substrings: one placeholder can be a
+/// prefix of another (`is` and `assert` become `bs` and `bssert`), and
+/// replacing `.bs` as a substring turned `Param.bssert` into
+/// `Param.isssert` whenever the hash map happened to visit `bs` first. The
+/// first segment is never mapped, because only names after a `.` are
+/// renamed. No segment the author wrote can equal a placeholder, because
+/// `rename_contextual_keywords` chooses each one to differ from every name
+/// the parser sees, after NFKC normalization.
 fn resolve_keyword_renames(
     name: &str,
     renames: &std::collections::HashMap<String, String>,
@@ -2479,12 +2723,11 @@ fn resolve_keyword_renames(
     if renames.is_empty() {
         return name.to_string();
     }
-    let mut result = name.to_string();
-    for (replacement, original) in renames {
-        // Replace .replacement with .original in dotted paths
-        let from = format!(".{replacement}");
-        let to = format!(".{original}");
-        result = result.replace(&from, &to);
+    let mut segments = name.split('.');
+    let mut result = segments.next().unwrap_or_default().to_string();
+    for segment in segments {
+        result.push('.');
+        result.push_str(renames.get(segment).map_or(segment, String::as_str));
     }
     result
 }
@@ -2527,7 +2770,7 @@ mod tests {
             assert!(!is_bool_compatible(&tp(t)), "{t}");
         }
         // A bare `unresolved` (any type), as `ExprType::new` builds it.
-        let bare = ExprType::new(crate::types::TypeCode::Unresolved, vec![]);
+        let bare = ExprType::new(crate::types::TypeCode::Unresolved, vec![]).unwrap();
         assert!(is_bool_compatible(&bare));
     }
 }

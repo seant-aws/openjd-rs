@@ -33,6 +33,14 @@ and its source template.
 - `maxLength`/`maxValue`: takes the minimum (most restrictive)
 - PATH-specific: `objectType` and `dataFlow` must be identical across definitions
 - Default value: last template to define one wins
+- RANGE_EXPR `minLength`/`maxLength`: each definition's lengths keep the rule of the document that
+  contains it (Template Schemas §1.2.1 and §2.10). Only the definitions whose document lists
+  `ENV_PARAMS` constrain the value, both as written and in canonical form; a definition in any other
+  document constrains no length. The merge keeps a second pair of bounds,
+  merged from the `ENV_PARAMS` definitions only, for these checks, and the pair merged from every
+  definition for the satisfiability check. With an EXPR-only Job Template declaring `minLength: 4`
+  and an `ENV_PARAMS` Environment Template supplying the `default` `1-3:2`, the default is accepted;
+  with the extensions swapped, it is rejected for its canonical form `1,3`.
 
 Conflicts produce `ModelError::Compatibility` with details about which templates conflict.
 
@@ -85,6 +93,13 @@ pub struct PathParameterOptions<'a> {
   element is reported, not just the first.
 - Lexical normalization follows the path format: under `PathFormat::Windows` both `/` and `\` separate
   components; under POSIX only `/` does, and a backslash is an ordinary filename character.
+  As in `posixpath.normpath` and `ntpath.normpath`, a `..` at the root of a rooted path is dropped,
+  while a relative result keeps each `..` that has no earlier component to cancel, and a relative
+  result with no components is `.`. A Windows drive-relative result (`C:x`) keeps its drive and is
+  otherwise relative, so `C:a\..` gives `C:` and `C:a\..\..\x` gives `C:..\x`. For example, with a
+  `current_working_dir` of `.`, the submitted values `.`, `sub/..`, `../x`, and `a/../../x` give `.`,
+  `.`, `../x`, and `../x`. An empty `current_working_dir` leaves a relative submitted value as
+  written.
 - `allowedValues`, `minLength`, and `maxLength` (and `item.*` for `LIST[PATH]`) are checked at two
   stages (Template Schemas §2.2, §2.12). Template validation checks a default as written. Job
   creation checks the joined value, for submitted values and defaults alike, because the join is done
@@ -94,16 +109,21 @@ pub struct PathParameterOptions<'a> {
   only by environment templates; `create_job` re-checks the job template's own parameters.
 
 **Value coercion:**
-- `coerce_from_str` — Parses string input (CLI): numeric parsing, boolean aliases
-  (`yes`/`no`/`on`/`off`/`1`/`0`), JSON list parsing for list types
+- `coerce_from_str` — Parses string input (CLI): numeric parsing that ignores white space
+  around the number (Template Schemas §7.5; see [parameters.md](parameters.md#value-coercion)),
+  boolean aliases (`yes`/`no`/`on`/`off`/`1`/`0`), JSON list parsing for list types
 - `coerce_to_job_parameter_type` — Validates typed input (library): type compatibility, numeric
-  widening (int → float), list element type validation
+  widening (int → float), and for `LIST[INT]`, `LIST[FLOAT]` and `LIST[LIST[INT]]` element-by-element
+  coercion through the same rule as JSON text (see [parameters.md](parameters.md#value-coercion))
 
 **Round trip:** a value `preprocess_job_parameters` returns should be a value it accepts as input.
 Both its input and output types are public, so a caller can hand its output straight back to it.
-`create_job` relies on something adjacent for every caller: it re-runs `check_constraints` over each
-value it is given (`create_job/mod.rs`, the "Validate parameter values against template constraints"
-loop at the start of `create_job`).
+`create_job` re-runs `check_constraints` over each value it is given, before anything else, which
+holds for every caller. A RANGE_EXPR value reaches it as a `range_expr`, whose spelling as
+submitted is gone, so the re-check tests only its canonical form, and only against the lengths of a
+template that lists `ENV_PARAMS`; `preprocess_job_parameters` has already checked the value as
+written and in canonical form against the same lengths. For a RANGE_EXPR Job Parameter in a template
+that does not list `ENV_PARAMS`, neither pass enforces length bounds.
 
 For `PATH` this holds because both passes check constraints against the same resolved value: the
 first pass joins a relative default and checks the joined path, and the second pass receives that
@@ -152,11 +172,13 @@ pub fn create_job(
 ) -> Result<job::Job, ModelError>
 ```
 
-Full template instantiation pipeline. Environment templates should
-already be merged into `job_parameter_values` via `preprocess_job_parameters` before
-calling this function. `ctx` carries the model profile and the
-`CallerLimits` that apply to this job instance. Its revision must
-match the template's and its extensions must cover every extension the
+Full template instantiation pipeline. It runs every stage below, including [the §7.4.1
+steps](#environments-and-their-values-env_params), and returns the Job
+([The result](#the-result)). Environment templates should already be
+merged into `job_parameter_values` via `preprocess_job_parameters` before calling this
+function. `ctx` carries the model profile and the `CallerLimits` that apply to this job
+instance (it has no path policy: every TEMPLATE-scope field evaluates with POSIX semantics,
+Expression Language §1.2.1). Its revision must match the template's and its extensions must cover every extension the
 template declares — enforced with a `Compatibility` error, since a
 context enabling fewer extensions would make every downstream
 evaluation ambiguous (template defect vs context artifact). Enabling
@@ -169,6 +191,12 @@ carried-forward checks below — runs under the caller's evaluation budgets
 (`CallerLimits::max_eval_memory_bytes` / `max_eval_operations`,
 defaults: the Expression Language spec's 100 MB / 10 M), the same
 budgets template validation and the session runtime apply.
+
+Before any Step, job creation checks the context and the Job Parameter values, resolves the
+Job name, builds the symbol tables, and runs the Job Environments' carried-forward checks. Then
+each Step in turn is instantiated, its Environments and their values are decided by §7.4.1
+steps 2–5 and 7 (see [Environments and their values](#environments-and-their-values-env_params)),
+and it is finished, which drops its template scope before the next Step's is built.
 
 1. Build symbol table from parameter values
 2. Resolve template-scope fields:
@@ -193,12 +221,14 @@ budgets template validation and the session runtime apply.
      depending on a job parameter is first checked here.
    - Host requirement values (amounts min/max, attribute values). Resolved amount bounds
      must be finite `f64` values; non-numeric, NaN, and infinite results are rejected.
+     White space around the number is ignored (Template Schemas §7.5), in a whole-field
+     expression's `float?` coercion and in a multi-segment string alike.
      Resolved `attributes[].anyOf` / `.allOf` elements are re-checked against
      `<AttributeCapabilityValue>` (§3.3.2.2) via
      `capabilities::validate_attribute_capability_value`, because decode skips that check
      when the element is a format string. Errors are reported at
-     `steps[i] -> hostRequirements -> attributes[j] -> anyOf[k]` so they read like the
-     decode-time error for a literal value. Only the first failing `anyOf`/`allOf` group on
+     `steps[i] -> hostRequirements -> attributes[j] -> anyOf[k]` for the list form, so they
+     read like the decode-time error for a literal value (the expression form is below). Only the first failing `anyOf`/`allOf` group on
      the first failing attribute is reported; decode accumulates every violation instead.
      The amount bound constraints (`min` non-negative, `max` positive, `min <= max`) are
      re-applied on the resolved value by `check_resolved_amount_bounds`, and the
@@ -209,7 +239,8 @@ budgets template validation and the session runtime apply.
      (so `{{ 4.0 }}` coerces to 4) and `int?` for the optional
      `targetRuntimeSeconds` (a whole-field `null` means the field is omitted);
      multi-segment strings concatenate and parse with surrounding whitespace
-     tolerated.
+     tolerated. Both forms ignore the same white space, since string-to-`int`
+     coercion trims it too (see `specs/expr/values.md` § from_str_coerce).
    - Parameter space ranges (evaluate range expressions, resolve FormatString ranges).
      A format string element of a range list resolves through one helper
      (`resolve_list_item`) for every task parameter type, with the target from
@@ -240,13 +271,21 @@ budgets template validation and the session runtime apply.
      the cap's message is not shown. Attribute `anyOf`/`allOf` values get the same
      list-item treatment in `instantiate`, with their §3.3.2 maximum of 50 values
      applied the same way: resolution stops at the element that takes the list past
-     50 (`... -> anyOf: exceeds 50 elements after resolution`).
+     50 (`... -> anyOf: exceeds 50 elements after resolution`). An `anyOf` or `allOf`
+     written as one expression (`AttributeValues::Expression`, which template validation
+     accepts only with ENV_PARAMS) resolves with the target type `list[string]?`: a list
+     has the same 50-value maximum (`... -> anyOf: exceeds 50 elements after resolution`),
+     a bad element is reported at the field with `list element <k>: `, an evaluation error
+     reads `Format string error: <field path>: <error>`, and `null` omits the field (§3.3.2).
+     The specification then discards an attribute left with neither field (§3.3 item 2);
+     `create_job` does not discard yet and reports `... -> attributes[j]: must have at
+     least one of anyOf or allOf after resolution.`
 
      Without EXPR an INT, CHUNK[INT] or FLOAT element is the base 2023-09
      `<TaskParameterStringValue>` and resolves to a string. A base format string
      only interpolates value references, so it cannot produce `null` or a list, and
-     the string form keeps the surrounding-whitespace tolerance of `<intstring>` and
-     `<floatstring>`, which §1.2.3 coercion lacks. The same is true with EXPR of any
+     the string form ignores white space around the number, as an `<intstring>` or
+     `<floatstring>` does (Template Schemas §7.5). The same is true with EXPR of any
      format string that is not a single whole-field `{{...}}`: literal text around
      its expressions, two or more expressions (`{{ Param.A }}{{ Param.B }}`), or no
      expressions (a literal FLOAT string such as `"02.50"`). A string is interpreted
@@ -264,8 +303,10 @@ budgets template validation and the session runtime apply.
 
      For a whole-field list-item expression the target's coercion applies
      (Expression Language §1.2.3), as for the chunks fields above: `{{ 3.0 }}` is 3
-     in an INT range, a STRING job parameter `"7"` is 7, and a value that cannot
-     coerce, such as a STRING `"abc"` or `" 7 "`, or a `list[string]` with a
+     in an INT range, a STRING job parameter `"7"` or `" 7 "` is 7 (coercion ignores
+     white space around the number, so the element gives the value it gives without
+     EXPR), and a value that cannot coerce, such as a STRING `"abc"` or `"\u200b7"`
+     (U+200B is not white space), or a `list[string]` with a
      non-numeric member (`["a"]`; `["1", "2"]` coerces member by member to `[1, 2]`),
      fails with the coercion error, for example `Task parameter '<name>' range[<k>]: Cannot
      coerce string to int | list[int] | nulltype`, followed by the expression and
@@ -277,9 +318,16 @@ budgets template validation and the session runtime apply.
      `<floatstring>` `"10"` would, not `10.0`. A float keeps the spelling it carries,
      alone or as a list member, when that spelling differs from what `format_float`
      gives (an equal one renders the same, and is not stored): a FLOAT job parameter
-     given as `2.50` renders `2.50`, and so does `{{ [Param.F] }}` as an element (the whole-field range
-     expression `"{{ [Param.F] }}"` renders `2.5`, because `resolve_float_range`
-     drops spellings there). A float with no spelling, such as a computed one or an
+     given as `2.50` renders `2.50`, and so does `{{ [Param.F] }}` as an element. The
+     float members of a whole-field range expression's list go through the same rule
+     (`float_range_value`), so `"{{ [Param.F] }}"` also renders `2.50` and
+     `"{{ Param.Floats }}"` gives the same tasks as `["{{ Param.Floats }}"]` (Expression
+     Language §1.3.4); its integer members are converted to float, as a list member's
+     are. A spelling that is not a number, which only an API caller's `Float64` can
+     carry, fails in both forms: `Task parameter '<name>' range[<k>]: value '<text>' is
+     not a number` for a list element, and `Task parameter '<name>' range expression
+     element <i>: ...` for the whole-field form, where `<i>` is the member's index in
+     the evaluated list. A float with no spelling, such as a computed one or an
      integer list member converted to float, renders through `format_float`:
      `{{ Param.Ints }}` with `[3, 4]` gives `3.0` and `4.0`. A STRING value that is an integer coerces to `int`
      first (Expression Language §1.2.3 prefers `int` for a string), so it renders as
@@ -298,8 +346,7 @@ budgets template validation and the session runtime apply.
      not apply §1.3.2 to range list elements of any type, with or without EXPR. It
      resolves each element to a string, so a `null` becomes an empty element and a
      list becomes its display text (`["b", "c"]`) instead of being dropped or
-     flattened, and there is no coercion: with EXPR, Python accepts a whole-field
-     STRING value `" 7 "` or `" 2.50 "` that openjd-rs rejects, and renders a STRING
+     flattened, and there is no coercion: with EXPR, Python renders a STRING
      value `"+5"` in a FLOAT element as `+5` where openjd-rs renders `5`. It converts a
      resolved INT or CHUNK[INT] element with Python's `int()`, which accepts
      underscores (`1_10` is 110), non-ASCII decimal digits (`١٠` and fullwidth
@@ -320,8 +367,16 @@ budgets template validation and the session runtime apply.
      typing of these elements (see [validation.md](validation.md)).
    - Step-level let bindings (template scope; a failure is reported at
      `steps[i] -> let[j]` — see the carried-forward checks below)
-3. With EXPR extension: inject `Job.Name` (before step instantiation)
-   and `Step.Name` (per step) into the symbol table
+3. With EXPR extension: inject `Job.Name` (before step instantiation) and `Step.Name` (per
+   step) into the symbol table, and with ENV_PARAMS `Job.EnvNames` (Template Schemas §7.3.1), a
+   `list[string]` of the names of the Job Environments, in written order, whatever their
+   `activation`; a shared name repeats, and Step Environments are not listed. It is concrete
+   before any TEMPLATE-scope expression, including a Step's `let`, but not in the scope of the
+   Job name or of an Environment parameter `default`. A Job Environment's carried-forward
+   checks (item 5) are given it only when the
+   Environment's fields read it, so the checks of Environments that do not read it cost the
+   same however many Job Environments there are. Each Environment that reads it is checked
+   with, and keeps in its `resolved_symtab`, the whole list.
 4. Carry forward session/task-scope fields as FormatString (plus action
    `timeout`/`notifyPeriodInSeconds`, which validate in template scope but
    resolve on the worker). A SimpleAction step (§8) is desugared here via
@@ -331,10 +386,17 @@ budgets template validation and the session runtime apply.
 5. Run the resolved-value checks on the carried-forward fields
    (next section) — job environments first, then each step as it is
    instantiated — accumulating every failure into one collection that
-   is reported once, after all steps
+   is reported once, with the errors of the §7.4.1 steps (see [Error
+   order](#error-order))
 6. Convert environments from template to job types
 7. Build step dependency list
-8. Attach resolved symbol table to each step
+8. After the step's `let` bindings, take §7.4.1 steps 2–5 and 7 for the Step (step 7 without
+   its single-layer rule; see [Environments and their
+   values](#environments-and-their-values-env_params)). Errors are filed by §7.4.1 step (see
+   [Error order](#error-order))
+9. Attach the resolved symbol table to the step
+10. Once every Step is decided, check the single-layer rule of §7.4.1 step 7 and build the
+    result (see [The result](#the-result))
 
 #### Resolved-value checks on carried-forward fields
 
@@ -387,14 +449,17 @@ time, with everything only a session can know left `Unresolved`:
 
 - **Task scope** (step scripts): concrete `Param.*` / `RawParam.*` /
   `Job.Name` / `Step.Name` / step-level `let` bindings; `Unresolved`
-  `Session.*`, PATH `Param.*`, `Task.Param.*` / `Task.RawParam.*`,
-  `Task.File.*`. Script-level `let` bindings are evaluated into the
+  `Session.*`, PATH `Param.*`, `Task.Param.*` / `Task.RawParam.*`
+  (typed by `TaskParameterType::expr_type` / `raw_expr_type`, as in
+  template validation's task scope), `Task.File.*`. Script-level `let` bindings are evaluated into the
   table (this subsumes the type check job creation has always run on
   them: a binding that fails with the real parameter values fails
   here, deterministically, rather than in every session).
 - **Session scope** (job and step environments): as above minus
-  `Task.*`, plus this environment's `Env.File.*` (`Unresolved`) and its
-  script-level `let` bindings evaluated in.
+  `Task.*`, plus this environment's `Env.File.*` and (ENV_PARAMS) its
+  `Env.Param.*` / `Env.RawParam.*` (all `Unresolved`, since a Session
+  binds them when it enters the environment), and its script-level `let`
+  bindings evaluated in.
   An environment `let` binding that fails to evaluate fails job
   creation, under the same error policy as every other evaluation this
   stage performs (see below): the bindings only evaluate when the
@@ -413,7 +478,10 @@ parsed it with, never the latest profile, so syntax the profile does
 not enable is refused here exactly as at template validation (and a
 crate upgrade cannot make job creation accept what pass 8 refused, or
 vice versa) — then evaluated under `PathFormat::Posix` with the
-caller's budgets. A failure is a check failure like any other: reported
+caller's budgets (in the host-scope blocks, whose library is
+`HostContext::Unresolved`, `path()` on a literal is `unresolved[path]`
+instead, and step-level bindings holding a path are bound unresolved; see
+[validation.md § Path Format](validation.md#path-format)). A failure is a check failure like any other: reported
 at the binding's path — `steps[i] -> let[j]`,
 `steps[i] -> script -> let[j]`,
 `steps[i] -> stepEnvironments[k] -> script -> let[j]`,
@@ -456,10 +524,11 @@ diagnostic from this stage names a synthesized node.
 
 **Aggregation.** Like pass 8, job creation reports every check failure
 in the template at once: one `ValidationErrors` collection is threaded
-through the job environments and every step (`instantiate_step` takes
-it as `&mut`) and converted to a single `ModelError::ModelValidation`
-once, after all steps are instantiated and before the caller-limit
-task-count and size checks. The order is pass 8's order — deterministic
+through the job environments and every step and converted to a single
+`ModelError::ModelValidation`
+once, together with the errors of the §7.4.1 steps and before them, as the
+Validation key of [Error order](#error-order) says; the caller-limit
+task-count and size checks come after them. The order is pass 8's order — deterministic
 except within one environment's `variables`, which is a `HashMap` and
 iterates in arbitrary order (shared with pass 8): `jobEnvironments` in template order, then each step in template
 order — its step-level `let`, its script (`let`, `onRun`
@@ -468,14 +537,24 @@ its `stepEnvironments` in order (`let`, `variables`, every action's
 `command`/`args`, every action's `timeout`/`cancelation`, embedded-file
 `data`). **Non-check failures are reported alone.** The job name and
 parameter constraints are checked before any check failure is
-collected, and the caller task-count / size caps after the collection
-is converted, so neither interacts with it. Resolving a step's host
+collected, and the caller task-count / size caps are reported only when
+no error at all was found, after every §7.4.1 step, so a cap is never
+reported together with a check failure. Resolving a step's host
 requirements or parameter space for real (a value that cannot coerce,
 a duplicate resolved capability name, an association length mismatch,
 …) aborts immediately, discarding any check failures collected from
 earlier scopes. These leave the job unconstructible
 rather than describing a defect in a carried-forward field, and they
 are reported with their own (pre-existing) error kinds and formats.
+
+**Task-count limit.** With `CallerLimits::max_task_count` set, each
+step's task count is `StepParameterSpaceIterator::len` with a chunk
+override of 1 (so a `CHUNK[INT]` parameter counts values, not chunks),
+and a step without a parameter space counts 1. Each count is an exact
+`u64` on every target, including wasm32, where a `usize` could not
+count `"1-5000000000"`. The counts are summed in `u128`, so the total
+cannot overflow, and a total above the limit fails with
+`Total task count (<total>) exceeds caller limit of <limit>.`
 
 **Error policy.** Evaluation/parse errors are reported exactly as in
 pass 8. `create_job` requires a context whose revision matches the
@@ -509,9 +588,291 @@ here and pass there. Callers lowering the budgets accept that
 granularity. Resolved-value constraint violations (the table above)
 are always reported.
 
-Cost note: job creation previously did not evaluate these fields, so the pass
-adds work proportional to what a single worker would do anyway — done
-once at submission instead of per-task-per-worker.
+Cost note: the pass does work proportional to what a single worker would
+do anyway, once at submission rather than per task per worker.
+
+### Environments and their values (ENV_PARAMS)
+
+Job creation takes the steps of Template Schemas §7.4.1 over the Job Template, in one pass, for
+every Job Template, whether or not it lists `ENV_PARAMS` (see [Without
+ENV_PARAMS](#without-env_params)). The **Environments of the Job**, in the Job's Environment order
+(§1.1 item 7), are `jobEnvironments` in written order; a Step's `stepEnvironments` follow them.
+In a Job Template that does not list `ENV_PARAMS`, every Job Environment behaves as
+`activation: ALWAYS`, and a disabled entry has no effect on it (§4 item 4, §7.4.1 step 4), so
+every Session enters every Job Environment. Job creation decides each Step's set of Job
+Environments from their `activation` and the Step's entries, and computes and checks the Step's
+effective values for those that declare `envParameterDefinitions`. It also binds each
+parameter's `Env.Param.<name>` and `Env.RawParam.<name>` as unresolved for an Environment's
+carried-forward checks ([create_job](#create_job)). It does not read an Environment's own
+`enableIf`, `hostRequirements` or `exclusiveGroup`.
+
+The sections below follow §7.4.1: what is done before any Step, then steps 2–5 and 7 for each
+Step in turn, after its `let` bindings (except step 7's single-layer rule, checked once every
+Step is decided), then the result. Step 6 decides an Environment's own `enableIf` and its
+`exclusiveGroup`, which job creation does not read, so it is not taken. A Step with an error
+from steps 1–4 is **stopped**: steps 5 and 7 are not taken for it, and it counts as entering no
+Environment ([Error order](#error-order)).
+
+Every list of names in these messages (parameters, Environments, Steps) is capped as template
+validation caps them ([validation.md](validation.md#name-lists)): at most 50 names and 512 bytes
+of text, the first name always listed, then "and N more". Only an entry's first undeclared key
+lists the declared names. So the error output is linear in the number of Steps and entries,
+whatever the name lengths.
+
+#### Before any Step
+
+- **Symbol tables.** Besides the Job Template's TEMPLATE scope ([create_job](#create_job) item
+  3), one more table is built once: the table a `default` resolves in, the Job Parameters and
+  `Job.Name` without `Job.EnvNames` (§4.5 item 1, §7.3.2).
+- **Literal `default`s.** Every literal `default` of every Job Environment is checked (§4.5 item
+  2), after the Job Environments' carried-forward checks, so one that fails is an error even when
+  every Step supplies the parameter, or no Step enters the Environment. A literal is checked with
+  the template-validation function, so the message matches pass 11's. Template validation already
+  rejects such a literal, so only a template built or edited in code reaches this check. A
+  second Job Environment of one name is an error if it declares parameters, and a second
+  definition of one parameter name is an error too, each in written order with the literals. The
+  second Job Environment's literal `default`s and duplicated parameter names are still checked,
+  as every other Job Environment's are, and a second definition's literal `default` against its
+  own definition, as template validation checks it (see
+  [Step 4](#step-4-the-steps-environment-set)).
+
+#### Step 2: entry enableIf
+
+Each `environment:` entry's `enableIf` (§3.2 item 3.2) is resolved as an expression field of
+type `bool` (see [template-types.md](template-types.md#expression-fields-76)) in the scope §7.3.2
+gives an entry, the Step's template scope, with the profile and library pass 8 checked it with,
+the caller's evaluation budgets, and POSIX paths (§7.6). Job creation evaluates the Step's `let`
+bindings once, with POSIX semantics, and the Step's script, its entries' `enableIf`s and its
+entries' values read the same values. A boolean scalar is its value. A `null` result
+("resolved to null, which does not fit type bool (Template Schemas §7.6)."), another type
+("resolved to a value of type T, which does not fit type bool …"), or an evaluation failure
+("could not be evaluated: <error>") is an error at `steps[i] -> dependencies[j] -> enableIf`,
+and the entry requests and supplies nothing. A scalar or `null` that template validation rejects
+is rejected here with its message too, for a template built in code, and so is a second entry of
+one Step for the same Environment (§3.2 constraint 3), so neither entry's values are silently
+dropped. A **disabled** entry requests and supplies nothing; step 4 decides what else it means.
+
+#### Step 3: resolving entries
+
+Every entry's name, enabled or disabled, is resolved against `jobEnvironments` (§3.2 item 3). A
+disabled entry is resolved to learn the `activation` that decides what it means (§3.2 item 3.2).
+
+- **A match:** the entry refers to the first `jobEnvironments` entry of that name, whatever
+  `required` says (§3.2 item 3). An enabled entry's `parameters` are checked at step 5 whatever
+  `required` says, so one that supplies parameters to an Environment that declares none is a
+  constraint 5 error.
+- **No match:** for an enabled entry with `required` true or absent, an error at `steps[i] ->
+  dependencies[j] -> environment`: "names Environment 'X', which is not a jobEnvironments entry
+  of the Job Template, and no Environment Template is attached. The entry is required; set
+  'required: false' if the Step can run without the Environment (Template Schemas §3.2.1 item
+  2)." With `required: false`, the entry has no effect (§3.2.1 item 2); job creation reports no
+  warning, and records it in the Step's `environment_statuses` as an
+  `OptionalEntryNotFound { step_template_dependency_index: j, environment: "X" }`, where `j` indexes
+  the Step template's `dependencies`. A disabled entry that names nothing has no effect and is
+  not recorded, whatever `required` says.
+
+#### Step 4: the Step's Environment set
+
+Each Job Environment applies to the Step, or not, by its `activation` and the Step's entries
+(§4 item 4):
+
+| `activation` | Applies to the Step | A disabled entry naming it |
+|---|---|---|
+| `ALWAYS` | always | an error, below |
+| `BY_DEFAULT` (the default) | unless a disabled entry declines it | declines it (`Declined`) |
+| `ON_REQUEST` | when an enabled entry refers to it | no effect |
+
+A declined Environment is not entered, exactly as an `ON_REQUEST` one the Step does not request:
+it gets no values for the Step, and neither the value checks nor constraint 7 apply to the Step.
+A disabled entry naming an `ALWAYS` Environment is an error at `steps[i] ->
+dependencies[j] -> enableIf`, "is false, so Step 'S' would decline Environment 'E', whose
+activation is ALWAYS: no Step can leave out an ALWAYS Environment (Template Schemas §3.2 item
+3.2).", once for each such Environment it names. Template validation reports it for an entry
+known there to be disabled (§7.6 rule 5).
+
+The Environments that apply, then the Step's `stepEnvironments`, are the set its Sessions
+enter.
+
+A `jobEnvironments` entry named like an earlier one (a template-validation error, reachable only
+by editing a decoded template) is reached by no entry: it applies to a Step as the first does,
+and gets no values of its own. One that declares parameters is an error at
+`jobEnvironments[k]`, "duplicate environment name: 'E'" (template validation's message), filed
+with the literal `default`s, since its definitions would otherwise be ignored. Likewise a
+parameter definition whose name an earlier one of the same Environment has is an error at
+`jobEnvironments[k] -> envParameterDefinitions[m]`, "duplicate parameter name: 'P'"; the first
+definition is the one used, as template validation types it.
+
+#### Step 5: effective values
+
+For each Environment that applies to the Step and declares `envParameterDefinitions`, every
+parameter's **effective value** (§3.2.2) is the value the Step's enabled entry for that
+Environment supplies, else the parameter's resolved `default`. So a Step gets values for every
+`ALWAYS` Environment that declares parameters and every `BY_DEFAULT` one it does not decline,
+whether or not it names them, and for each `ON_REQUEST` one it requests. An Environment that
+does not apply to the Step has no values for it, and its parameters without a `default` need
+no value from it.
+
+- **Literal values** (no `{{`) are checked with the template-validation function (the Job
+  Parameter `default` decoder of the type, list elements that are not format strings, the
+  definition's constraints), so the messages match pass 11's, then converted.
+- **Format-string values** are TEMPLATE-scope fields (§7.3.2, §7.4), so they resolve with POSIX
+  semantics on every host (Expression Language §1.2.1) under the caller's budgets:
+  `path(RawParam.Dir) / 'sub'` joins with `/` and reads `\` as a filename character. An entry
+  value's scope is step 2's; a `default`'s is the `default` table above. A single `{{ }}`
+  expression evaluates with the parameter's expression type as its target type, and the result is
+  coerced to the parameter's type (a `path` result becomes its string). For PATH and LIST[PATH] a
+  `string` (or `list[string]`) result becomes a POSIX `path`, which keeps its text:
+  `{{RawParam.Dir}}` with `C:\x` is `C:\x`, as the literal `C:\x` and `{{RawParam.Dir}}{{ '' }}`
+  are. Any other format string resolves to a string and is converted as a submitted Job Parameter
+  value would be, with no directory join. A list-typed value that is not a single expression is an
+  error (template validation already rejects it).
+- **PATH values**, and each LIST[PATH] element, are used as given (§4.5 item 3): never joined
+  with a directory, and not checked against any form. A relative path, `C:dir`, `\dir`, an empty
+  string and a URI are values like any other, and a relative literal `default` is no error. The
+  value is stored as resolved: a literal or a multi-segment format string as written, a single
+  expression as the string of its result.
+- **Constraints** (constraint 6; §4.5 items 2, 4 and 5) are checked against the stored value,
+  and a RANGE_EXPR's `minLength` and `maxLength` also against the value as written (§4.5 item
+  4), a single expression's string result being read by evaluating it again with no target
+  type; a single expression whose result is a `range_expr` has only its canonical form, which
+  must be a valid `<IntRangeExpr>` (`{{ Param.R[1:] }}` with `R` `5` is an error at the value).
+- **RANGE_EXPR** values are stored as their `range_expr`, whose transport form is its canonical
+  form, so two values that denote the same integers are equal (§3.2.2): `1-3` and `1,2,3` are one
+  value for `Step::environment_parameters_equal`.
+- **Constraint 5:** a key that the Environment does not declare, including any key of an entry
+  for an Environment that declares no parameters, is an error at the entry, whatever the entry's
+  `required` says. An Environment that declares none gets one error at `steps[i] ->
+  dependencies[j] -> parameters`, the message template validation gives
+  ([validation.md](validation.md)), naming the Environment and the supplied keys.
+- **Constraint 7:** a parameter with neither a supplied value nor a `default`, of an
+  Environment that applies to the Step, is reported at `steps[i]`, in one error per Step: "Step
+  '<step>' does not supply required parameter(s) <list>. In an 'environment:' dependency, a Step
+  must supply every parameter without a default of each Environment that applies to it (<why>),
+  whatever that Environment's own enableIf is.", where "parameter(s)" is "parameter" for one and
+  "parameters" for more, `<list>` gives each Environment's missing parameters followed by its
+  name, as in [validation.md](validation.md#constraint-7), and `<why>` says which
+  `jobEnvironments` entries apply. It is filed under the first Environment it lists. Template
+  validation already rejects the case where the Step's entries are known (§7.6 rule 5).
+- **A non-literal `default`** is resolved the first time a Step takes it, and kept, since its
+  value does not depend on the Step. A failure is reported once, at `jobEnvironments[k] ->
+  envParameterDefinitions[m] -> default`, prefixed `for Step '<name>', which does not supply
+  this parameter:`, naming the first Step that takes it. One that no Step takes is never
+  evaluated.
+
+A supplied value that fails is reported at `steps[i] -> dependencies[j] -> parameters ->
+<name>`. Each value's conversion and checks, and a `default` that fails, are kept for step 7,
+which reports them; a Step with a value that fails has no values for that Environment.
+
+#### Step 7: value checks and the single-layer rule
+
+For each Environment the Step enters, the checks step 5 kept are reported, by the Environment's
+place in the Job's Environment order. Once every Step is decided, the `WRAP_ACTIONS` single-layer
+rule (RFC 0008) is checked over each Step's set: the Job Environments it enters, by name, and its
+Step Environments. More than one Environment that defines wrap hooks is
+an error at `steps[i]` naming them. Steps with the same list of layers get one error, at the
+first one's path and filed under it, naming them ("the Sessions of Steps 'A' and 'B' would enter
+…"), as template validation reports it. Template validation checks the layers that are certainly
+entered (§7.6 rule 5; see [validation.md](validation.md)); this check also covers an entry
+`enableIf` known only at job creation. It does not yet apply an Environment's own `enableIf` or
+`exclusiveGroup` (see [Environments and their values](#environments-and-their-values-env_params)):
+every Step Environment that defines wrap hooks counts, and so does every Job Environment step 4
+enters, so it can reject a Job whose template validation passed.
+
+#### The result
+
+`create_job` returns the Job, and reports no warnings. The Job's `extensions` are the Job
+Template's. Each Step records what steps 3 to 5 decided (see
+[job-types.md](job-types.md#environment-statuses-env_params)):
+
+- `environment_parameters` are its values, one entry for each Job Environment it enters that
+  declares parameters, in the Job's Environment order, or `None` when there are none (see
+  [job-types.md](job-types.md#step)).
+- `environment_statuses`, when the Job Template lists `ENV_PARAMS` (else `None`), lists every
+  Environment the Step considered, in the Job's Environment order (`jobEnvironments`, then its
+  `stepEnvironments`), each with its document (`JobTemplate`), scope and status:
+
+  | Environment | Status |
+  | --- | --- |
+  | applies (step 4) | `Entered` |
+  | `BY_DEFAULT`, declined by a disabled entry (step 4) | `Declined` |
+  | `ON_REQUEST`, not requested | not listed |
+
+  Every Step Environment is `Entered`. It also lists in `optional_entries_not_found` each
+  enabled `required: false` entry that named no Environment (step 3), which has no effect.
+
+  The statuses are the only record of the Job Environments a Step enters:
+  `Job::entered_job_environments(step)` lists them, `Step::enters_job_environment` answers for one
+  and `Step::enters_same_job_environments` compares two Steps (see
+  [job-types.md](job-types.md#step)).
+
+The statuses are built from the same decisions the single-layer rule of step 7 reads, so the
+Environments they mark `Entered` are the ones it counts. A Step that is stopped fails job
+creation, so no status of it is returned.
+
+#### Error order
+
+Every error is filed under a key: the §7.4.1 step, then the Step's index, then a position within
+the Step. The errors are reported in key order, and in the order they were filed within a key,
+so the order across keys does not depend on the order the checks run in. Template Schemas
+§7.4.1 leaves the order of reported errors unspecified; this is openjd-rs's.
+
+| Key | Errors | Position |
+|-----|--------|----------|
+| Validation | the template-validation-style checks job creation makes: the Job Environments' carried-forward resolved-value checks, then their literal `default`s and duplicated Environment and parameter names, in the Job's Environment order and written order, then each Step's carried-forward checks and their `let` bindings | the order they are made |
+| Step 2 | an entry's `enableIf` that fails; a duplicate entry | the entry's index |
+| Step 3 | an enabled, required entry that names no Environment | the entry's index |
+| Step 4 | a disabled entry for an `ALWAYS` Environment | the entry's index |
+| Step 5 | an entry's undeclared key (constraint 5); constraint 7, for every Environment that applies to the Step (by the first Environment the message names) | the Environment's place in the Job's Environment order (from step 5 on, an error is about an Environment, so it is ordered by the Environment, not by the entry that names it) |
+| Step 7 | the value checks (constraint 6); the single-layer rule | as for step 5; the single-layer rule after the Step's Environments |
+
+An error that names several Steps (the single-layer rule for one list of layers) is filed under
+the first of them.
+
+A stopped Step's errors under steps 5 and 7 are dropped, so its value, constraint 7 and
+single-layer errors appear once its step 1–4 errors are fixed; the other Steps are checked in
+full. A Step-level `let`
+binding that fails leaves its Step uninstantiable. The other Steps are still instantiated, but
+only the Validation errors and step 2's are reported for them. These abort job creation at once
+and keep their own forms:
+
+- resolving a Step's own host requirements or parameter space (a value that cannot coerce, a
+  duplicate resolved capability name, an association length mismatch, …);
+- a caller limit (task count, script and Environment sizes), checked only when no other error
+  was found, so any other error is reported in its place; a limit's error is for `Template`.
+
+Every other error is in one `ModelValidation` error for `JobTemplate`, with paths relative to the
+Job Template.
+
+For example, take a Job Template `lic.yaml` that lists `ENV_PARAMS`, with a BOOL Job Parameter
+`UseLic`, the Job Environment `Lic`, with the INT parameter `Seats` without a `default`, and a
+Step `S` with the entry `{environment: Lic, enableIf: "Param.UseLic"}`, which supplies none, and
+the entry `{environment: Missing}`, required by default, which no Environment defines. The
+`Missing` entry (step 3) stops `S`, so constraint 7 for `Lic` (step 5) is not reported, and job
+creation with `UseLic` true reports only:
+
+```
+Model validation error: 1 validation error for JobTemplate
+steps[0] -> dependencies[1] -> environment:
+	names Environment 'Missing', which is not a jobEnvironments entry of the Job Template, and no Environment Template is attached. The entry is required; set 'required: false' if the Step can run without the Environment (Template Schemas §3.2.1 item 2).
+```
+
+With the `Missing` entry removed, it reports the `Seats` error at `steps[0]`. If the `Missing`
+entry is moved to a second Step that also has the `Lic` entry, both Steps' errors are reported,
+the step 3 error first. (With the entry `{environment: Lic}`, `Lic` applies to `S` whatever the
+Job Parameters, so template validation rejects the template for the missing `Seats`, §3.2
+constraint 7.)
+
+##### Without ENV_PARAMS
+
+A Job Template that does not list `ENV_PARAMS` follows the same rule. One that template
+validation accepts has no `environment:` entries and no Environment parameters, so steps 1–5
+file nothing for it, and no Step is stopped. (A template built or edited in code can
+still carry entries; they are resolved and checked as with `ENV_PARAMS`, and a Step with a step
+1–4 error is stopped, except that a disabled entry has no effect, since every Job Environment
+behaves as `ALWAYS`.) What does apply is filed under the same keys: the template-validation-style
+re-checks (Validation) and the single-layer rule over each Step's set (Step 7). So a template that
+template validation accepts gets the errors of its own checks, for `JobTemplate`, in the order
+they were found, and a caller limit only when there are none.
 
 ### convert_environment
 

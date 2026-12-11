@@ -4,23 +4,22 @@
 
 //! Tests covering the public `template::*` surface.
 //!
-//! After promoting `template` from `pub(crate)` to `pub mod` and
-//! re-exporting the per-variant `JobParameterDefinition` inner
-//! struct types, external callers can pattern-match on enum variants
-//! and read per-variant fields by name. This file is a smoke test of
-//! that surface — it exercises every type that is now nameable from
-//! outside the crate, so a future change that accidentally narrows
-//! the public surface (e.g. flipping a `pub use` back to
-//! `#[cfg(test)]`) breaks the build here rather than silently
+//! `template` is a `pub mod` that re-exports the per-variant
+//! `JobParameterDefinition` inner struct types, so external callers
+//! can pattern-match on enum variants and read per-variant fields by
+//! name. This file is a smoke test of that surface — it exercises
+//! every type that is nameable from outside the crate, so a change
+//! that accidentally narrows the public surface (e.g. flipping a
+//! `pub use` to `#[cfg(test)]`) breaks the build here rather than silently
 //! breaking a downstream consumer.
 
 use openjd_model::decode_environment_template;
 use openjd_model::decode_job_template;
 use openjd_model::template::{
-    Action, AmountRequirement, AttributeRequirement, BoolUserInterface, CancelationMode,
-    ChunkIntTaskParameterDefinition, ChunksDefinition, Description, EmbeddedFile, Environment,
-    EnvironmentActions, EnvironmentScript, EnvironmentTemplate, ExtensionName, FileFilter,
-    FlexFloat, FlexInt, FloatRange, FloatRangeItem, FloatTaskParameterDefinition,
+    Action, AmountRequirement, AttributeRequirement, AttributeValues, BoolUserInterface,
+    CancelationMode, ChunkIntTaskParameterDefinition, ChunksDefinition, Description, EmbeddedFile,
+    Environment, EnvironmentActions, EnvironmentScript, EnvironmentTemplate, ExtensionName,
+    FileFilter, FlexFloat, FlexInt, FloatRange, FloatRangeItem, FloatTaskParameterDefinition,
     FloatUserInterface, HiddenOnlyUserInterface, HostRequirements, IntOrFormatString, IntRange,
     IntTaskParameterDefinition, IntUserInterface, JobBoolParameterDefinition,
     JobFloatParameterDefinition, JobIntParameterDefinition, JobListBoolParameterDefinition,
@@ -147,7 +146,8 @@ fn job_template_field_access() {
 
     // StepDependency.
     let dep = &steps[1].dependencies.as_ref().unwrap()[0];
-    assert_eq!(dep.depends_on, "S0");
+    assert_eq!(dep.depends_on.as_deref(), Some("S0"));
+    assert_eq!(dep.step(), Some("S0"));
 }
 
 #[test]
@@ -204,7 +204,10 @@ fn step_template_full_surface() {
     assert_eq!(amount.min.as_ref().unwrap().raw(), "4");
     let attr: &AttributeRequirement = &hr.attributes.as_ref().unwrap()[0];
     assert_eq!(attr.name.raw(), "attr.worker.os.family");
-    assert_eq!(attr.any_of.as_ref().unwrap()[0].raw(), "linux");
+    let Some(AttributeValues::List(any_of)) = &attr.any_of else {
+        panic!("anyOf is a list: {:?}", attr.any_of);
+    };
+    assert_eq!(any_of[0].raw(), "linux");
 
     let script: &StepScript = s.script.as_ref().unwrap();
     let actions: &StepActions = &script.actions;

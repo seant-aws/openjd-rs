@@ -509,17 +509,28 @@ impl FormatString {
     /// True if any `{{...}}` segment is more than a bare dotted-name lookup
     /// (e.g., contains arithmetic, function calls, or list comprehensions —
     /// anything that requires the EXPR extension).
+    ///
+    /// A bare dotted name is written as one: identifiers joined by `.`
+    /// (Template Schemas §7.3 `<ValueReference>`), with any white space
+    /// that the expression parser accepts between them, as the reference
+    /// implementation allows. A name in parentheses such as `{{ (Param.X) }}`,
+    /// or one with a comment or line continuation in it, is an expression.
     pub fn has_complex_expressions(&self) -> bool {
         self.segments.iter().any(|s| match s {
-            Segment::Expression { parsed, .. } => parsed.as_name_lookup().is_none(),
+            Segment::Expression { parsed, .. } => !is_written_as_name(parsed),
             Segment::Literal(_) => false,
         })
     }
 
-    /// Names of all bare dotted-name interpolations (`{{Param.Name}}`-style).
-    /// Complex expressions (arithmetic, function calls, etc.) are not
-    /// included — callers that want all referenced symbols should use
-    /// [`accessed_symbols`](Self::accessed_symbols).
+    /// Names of all interpolations whose expression is a dotted-name lookup
+    /// (`{{Param.Name}}`-style). Other expressions (arithmetic, function
+    /// calls, etc.) are not included — callers that want all referenced
+    /// symbols should use [`accessed_symbols`](Self::accessed_symbols).
+    ///
+    /// The test is the expression's meaning, so `{{ (Param.Name) }}` is
+    /// included. [`has_complex_expressions`](Self::has_complex_expressions)
+    /// also checks how the name is written, and counts that interpolation
+    /// as complex.
     pub fn expression_names(&self) -> Vec<&str> {
         self.segments
             .iter()
@@ -604,6 +615,19 @@ impl FormatString {
 /// E.g. for "Param.Name.upper", if source has Param.Name = "hello" (a Value),
 /// we copy Param.Name into dest. The ".upper" part is a method call, not a
 /// symtab key.
+///
+/// A symbol that resolves to a table is inserted into `dest` under the
+/// symbol's full text as one key, so a dotted symbol becomes a top-level
+/// entry whose name contains dots (item 18 of §3 of
+/// `reports/expr-quality-evaluation-report.md`).
+///
+/// A value whose path conflicts with an entry already in `dest` (a value at
+/// one of its prefixes, or a table at its path) is not copied, and `dest` is
+/// left as it was. That cannot happen when every entry in `dest` was copied
+/// from `source`, because a path in `source` is either a value or a table,
+/// never both. `openjd-model`'s `filter_symtab_for_step` and
+/// `filter_symtab_for_environment` fill `dest` that way: each starts from an
+/// empty table and copies only from the one full symbol table.
 pub fn copy_symbol_value(symbol: &str, source: &SymbolTable, dest: &mut SymbolTable) {
     let parts: Vec<&str> = symbol.split('.').collect();
     // Walk into source, building the dotted key as we go.
@@ -614,6 +638,9 @@ pub fn copy_symbol_value(symbol: &str, source: &SymbolTable, dest: &mut SymbolTa
             Some(SymbolTableEntry::Value(v)) => {
                 // Found the value — copy it at this dotted path
                 let key = parts[..=i].join(".");
+                // Fails only on a conflict with an entry `dest` held before
+                // this call (see the doc comment), which leaves `dest` as it
+                // was: the copy is skipped.
                 let _ = dest.set(&key, v.clone());
                 return;
             }
@@ -648,34 +675,27 @@ impl std::hash::Hash for FormatString {
         self.raw.hash(state);
     }
 }
+/// A format string is a string (Template Schemas §7.3), so only a string
+/// deserializes. A number, boolean, or null fails with serde's
+/// `invalid type: ..., expected a string` error rather than being converted
+/// to its text.
+///
+/// The impl asks for any value and accepts only a string, rather than
+/// asking for a string, because a self-describing deserializer such as a
+/// YAML one hands a plain scalar like `123` to a string request as its text.
 impl<'de> serde::Deserialize<'de> for FormatString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct FsVisitor;
-        impl<'de> serde::de::Visitor<'de> for FsVisitor {
+        struct StringVisitor;
+        impl de::Visitor<'_> for StringVisitor {
             type Value = FormatString;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "a string or number")
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a string")
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<FormatString, E> {
                 FormatString::new(v).map_err(de::Error::custom)
             }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<FormatString, E> {
-                FormatString::new(&v).map_err(de::Error::custom)
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<FormatString, E> {
-                FormatString::new(&v.to_string()).map_err(de::Error::custom)
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<FormatString, E> {
-                FormatString::new(&v.to_string()).map_err(de::Error::custom)
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<FormatString, E> {
-                FormatString::new(&v.to_string()).map_err(de::Error::custom)
-            }
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<FormatString, E> {
-                FormatString::new(&v.to_string()).map_err(de::Error::custom)
-            }
         }
-        deserializer.deserialize_any(FsVisitor)
+        deserializer.deserialize_any(StringVisitor)
     }
 }
 impl serde::Serialize for FormatString {
@@ -761,6 +781,19 @@ fn check_comprehension_vars(
         _ => {}
     }
     Ok(())
+}
+
+/// True if `parsed` is a dotted name and its text is that name, apart from
+/// white space between the tokens. `as_name_lookup` reads the AST, which
+/// keeps no parentheses, comments, or line continuations.
+fn is_written_as_name(parsed: &crate::eval::ParsedExpression) -> bool {
+    parsed.as_name_lookup().is_some_and(|name| {
+        parsed
+            .expression()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .eq(name.chars())
+    })
 }
 
 fn parse_segments(input: &str, profile: &ExprProfile) -> Result<Vec<Segment>, ExpressionError> {
@@ -1060,6 +1093,8 @@ impl<'a> FormatStringOptions<'a> {
 }
 
 /// Escape `{{` and `}}` in a string so the format string parser treats them as literals.
+/// A lone `{` directly before `}}` is escaped too, so it cannot join the
+/// escape's opening `{{`.
 #[must_use]
 pub fn escape_format_string(value: &str) -> String {
     let mut result = String::new();
@@ -1071,6 +1106,13 @@ pub fn escape_format_string(value: &str) -> String {
         } else if c == '}' && chars.peek() == Some(&'}') {
             chars.next();
             result.push_str("{{ \"}\" + \"}\" }}");
+        } else if c == '{' && {
+            let mut ahead = chars.clone();
+            ahead.next() == Some('}') && ahead.next() == Some('}')
+        } {
+            // A lone `{` right before an escaped `}}` would join the
+            // escape's opening `{{` into `{{{`, which does not parse.
+            result.push_str("{{ \"{\" }}");
         } else {
             result.push(c);
         }
@@ -1152,6 +1194,38 @@ mod tests {
     fn complex_parses() {
         let fs = FormatString::new("{{Param.X + 1}}").unwrap();
         assert!(fs.has_complex_expressions());
+    }
+    /// A bare reference is a dotted name as written (Template Schemas
+    /// §7.3); white space between its tokens is allowed, as in the
+    /// reference implementation.
+    #[test]
+    fn complex_expressions_by_how_a_name_is_written() {
+        for simple in [
+            "{{Param.X}}",
+            "{{ Param.X }}",
+            "{{ Param . X }}",
+            "{{Param.\nX}}",
+            "{{ Task.Param.if }}",
+            "a{{Param.X}}b{{RawParam.Y}}",
+        ] {
+            let fs = FormatString::new(simple).unwrap();
+            assert!(!fs.has_complex_expressions(), "{simple}");
+        }
+        for complex in [
+            "{{ (Param.X) }}",
+            "{{ ((Param.X)) }}",
+            "a{{ Param.X }}{{ (Param.Y) }}",
+            "{{ Param#c\n.X }}",
+            "{{ Param\\\n.X }}",
+            "{{ 1 }}",
+            "{{ Param.X[0] }}",
+        ] {
+            let fs = FormatString::new(complex).unwrap();
+            assert!(fs.has_complex_expressions(), "{complex}");
+        }
+        // `expression_names` reads the meaning, not the spelling.
+        let fs = FormatString::new("{{ (Param.X) }}").unwrap();
+        assert_eq!(fs.expression_names(), vec!["Param.X"]);
     }
     #[test]
     fn missing_close() {
@@ -1257,7 +1331,7 @@ mod tests {
         let mut st = SymbolTable::new();
         st.set(
             "Param.X",
-            crate::ExprValue::unresolved(crate::ExprType::list(crate::ExprType::INT)),
+            crate::ExprValue::unresolved(crate::ExprType::list(crate::ExprType::INT).unwrap()),
         )
         .unwrap();
         let host_lib = crate::FunctionLibrary::for_profile(
@@ -1290,6 +1364,30 @@ mod tests {
             .is_ok());
     }
 
+    /// A lone `{` before `}}` must not escape to `{{{ ... }}`, which does not
+    /// parse. Found by the `expr_format_string` fuzz target.
+    #[test]
+    fn escape_format_string_lone_brace_before_closing_pair() {
+        for s in ["{}}", "a{}}b", "{}}{", "{}}}", "{{}}}"] {
+            let escaped = escape_format_string(s);
+            let fs =
+                FormatString::new(&escaped).unwrap_or_else(|e| panic!("{s:?} -> {escaped:?}: {e}"));
+            assert_eq!(
+                fs.resolve_string_with(&SymbolTable::new(), &FormatStringOptions::new())
+                    .unwrap(),
+                s
+            );
+        }
+        assert_eq!(
+            escape_format_string("{}}"),
+            "{{ \"{\" }}{{ \"}\" + \"}\" }}"
+        );
+        // A lone `{` is escaped only when `}}` follows it; elsewhere it
+        // stays literal.
+        for s in ["a{}b", "{x}", "{", "a{"] {
+            assert_eq!(escape_format_string(s), s);
+        }
+    }
     #[test]
     fn escape_format_string_no_special_chars() {
         assert_eq!(escape_format_string("hello world"), "hello world");
@@ -1544,6 +1642,26 @@ mod tests {
 
         assert_eq!(dest.get_value("Param.Frame"), Some(&ExprValue::Int(1)));
         assert!(dest.get("Param.Missing").is_none());
+    }
+
+    #[test]
+    fn copy_symbol_value_skips_a_path_that_conflicts_with_dest() {
+        let mut src = SymbolTable::new();
+        src.set("A.B.C", ExprValue::Int(1)).unwrap();
+        src.set("X", ExprValue::Int(2)).unwrap();
+
+        // A value at a prefix of the copied path.
+        let mut dest = SymbolTable::new();
+        dest.set("A.B", ExprValue::Int(9)).unwrap();
+        copy_symbol_value("A.B.C", &src, &mut dest);
+        assert_eq!(dest.all_paths(""), vec!["A.B".to_string()]);
+        assert_eq!(dest.get_value("A.B"), Some(&ExprValue::Int(9)));
+
+        // A table at the copied path.
+        let mut dest = SymbolTable::new();
+        dest.set("X.Y", ExprValue::Int(9)).unwrap();
+        copy_symbol_value("X", &src, &mut dest);
+        assert_eq!(dest.all_paths(""), vec!["X.Y".to_string()]);
     }
 
     #[test]

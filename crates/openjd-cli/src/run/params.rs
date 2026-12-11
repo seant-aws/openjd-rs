@@ -6,14 +6,17 @@
 
 use crate::common::{read_input_file_with, MAX_FILE_INPUT_SIZE};
 use openjd_sessions::path_mapping::PathMappingRule;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Parse job parameters from CLI `--job-param` / `-p` arguments.
 ///
 /// Supports `Key=Value`, `file://path` (JSON/YAML), and inline JSON `{...}`.
+/// `float_params` names the FLOAT parameters the templates define, so that a
+/// number given to one is a float value (see `json_val_to_expr`).
 pub fn parse_cli_parameters(
     args: &[String],
+    float_params: &HashSet<String>,
 ) -> Result<HashMap<String, openjd_expr::ExprValue>, Box<dyn std::error::Error>> {
     let mut params = HashMap::new();
     for arg in args {
@@ -38,14 +41,14 @@ pub fn parse_cli_parameters(
             )
             .map_err(|_| format!("Job parameter file '{}' should contain a dictionary.", arg))?;
             for (k, v) in value.as_object().unwrap() {
-                params.insert(k.clone(), json_val_to_expr(v));
+                params.insert(k.clone(), json_val_to_expr(v, float_params.contains(k)));
             }
         } else if arg.starts_with('{') && arg.ends_with('}') {
             let value: serde_json::Value = serde_json::from_str(arg)
                 .map_err(|_| format!("Job parameter string ('{arg}') not formatted correctly. It must be key=value pairs, inline JSON, or a path to a JSON or YAML document prefixed with 'file://'."))?;
             if let Some(obj) = value.as_object() {
                 for (k, v) in obj {
-                    params.insert(k.clone(), json_val_to_expr(v));
+                    params.insert(k.clone(), json_val_to_expr(v, float_params.contains(k)));
                 }
             } else {
                 return Err(format!("Job parameter ('{arg}') must contain a dictionary mapping job parameters to their value.").into());
@@ -62,10 +65,69 @@ pub fn parse_cli_parameters(
     Ok(params)
 }
 
-fn json_val_to_expr(v: &serde_json::Value) -> openjd_expr::ExprValue {
+/// The names of the FLOAT job parameters `job_template` and
+/// `environment_templates` define, for [`parse_cli_parameters`].
+pub fn float_parameter_names(
+    job_template: &openjd_model::template::JobTemplate,
+    environment_templates: &[openjd_model::template::EnvironmentTemplate],
+) -> HashSet<String> {
+    let env_params = environment_templates
+        .iter()
+        .filter_map(|et| et.parameter_definitions.as_deref())
+        .flatten();
+    job_template
+        .parameter_definitions_list()
+        .iter()
+        .chain(env_params)
+        .filter(|p| p.job_param_type() == openjd_model::types::JobParameterType::Float)
+        .map(|p| p.name().to_string())
+        .collect()
+}
+
+/// A parameter value from a JSON or YAML document. `float_param` says the
+/// parameter is a FLOAT.
+///
+/// A FLOAT given as a number has no spelling, so it is written the way a
+/// computed float is, as CPython's `repr` writes it (Expression Language
+/// §1.3.4): the number `2` is `2.0`. Here:
+///
+/// - Any number given to a FLOAT is a float value with no spelling, whatever
+///   its size.
+/// - Otherwise, a number serde_json reads as a float is its text as Python
+///   writes it (`repr(float)`, which is also `str(float)`): `format_float`'s
+///   text, but `-0.0` for negative zero. An INT or BOOL reads that text, so
+///   `3.0` is refused as it was when every number was text. serde_json reads
+///   `-0`, and an integer below `i64::MIN` or above `u64::MAX`, as a float.
+/// - Otherwise, an integer is its digits, so a STRING keeps them and an INT
+///   reads or quotes them.
+///
+/// Anything else is passed as its JSON text.
+fn json_val_to_expr(v: &serde_json::Value, float_param: bool) -> openjd_expr::ExprValue {
+    use openjd_expr::ExprValue;
     match v {
-        serde_json::Value::String(s) => openjd_expr::ExprValue::String(s.clone()),
-        other => openjd_expr::ExprValue::String(other.to_string()),
+        serde_json::Value::String(s) => ExprValue::String(s.clone()),
+        serde_json::Value::Number(n) => {
+            let float = n
+                .as_f64()
+                .and_then(|f| openjd_expr::value::Float64::new(f).ok());
+            match float {
+                Some(f) if float_param => ExprValue::Float(f),
+                Some(f) if n.is_f64() => ExprValue::String(python_float_text(f.value(), n)),
+                _ => ExprValue::String(n.to_string()),
+            }
+        }
+        other => ExprValue::String(other.to_string()),
+    }
+}
+
+/// `f`, read from the JSON number `n`, as Python's `repr(float)` writes it.
+/// `f` has passed `Float64::new`, which drops the sign of zero, so the sign
+/// is read from `n`.
+fn python_float_text(f: f64, n: &serde_json::Number) -> String {
+    if f == 0.0 && n.as_f64().is_some_and(f64::is_sign_negative) {
+        "-0.0".to_string()
+    } else {
+        openjd_expr::value::format_float(f)
     }
 }
 
@@ -189,14 +251,17 @@ pub fn coerce_task_params(
     for (name, value) in params {
         let tp = &space.task_parameter_definitions[name];
         let (param_type, expr_value) = match tp {
+            // INT and FLOAT values are numeric strings: white space around
+            // the number is ignored, as in a template (Template Schemas §7.5).
             TaskParameter::Int { .. } => {
                 let v: i64 = value
+                    .trim()
                     .parse()
                     .map_err(|_| format!("Task parameter '{name}': expected INT, got '{value}'"))?;
                 (TaskParameterType::Int, openjd_expr::ExprValue::Int(v))
             }
             TaskParameter::Float { .. } => {
-                let v: f64 = value.parse().map_err(|_| {
+                let v: f64 = value.trim().parse().map_err(|_| {
                     format!("Task parameter '{name}': expected FLOAT, got '{value}'")
                 })?;
                 if !v.is_finite() {
@@ -331,6 +396,53 @@ mod tests {
         assert_eq!(tasks.len(), 6);
         for (task, expected) in tasks.iter().zip(["yes", "no", "on", "off", "y", "n"]) {
             assert_eq!(task["Value"], expected);
+        }
+    }
+
+    #[test]
+    fn yaml_tasks_keep_wrong_case_core_scalars_as_strings() {
+        // YAML 1.2 Core resolves only lowercase, capitalized and uppercase
+        // spellings of true, false, null and the non-finite floats. Any
+        // other casing is a string, as in the Python implementation.
+        let values = ["tRUE", "FAlse", "NUlL", ".NAn", "-.iNF"];
+        let mut file = tempfile::NamedTempFile::with_suffix(".yaml").unwrap();
+        for value in values {
+            writeln!(file, "- Value: {value}").unwrap();
+        }
+        let arg = format!("file://{}", file.path().display());
+
+        let tasks = parse_tasks_arg(&arg).unwrap();
+
+        assert_eq!(tasks.len(), values.len());
+        for (task, expected) in tasks.iter().zip(values) {
+            assert_eq!(task["Value"], expected);
+        }
+    }
+
+    #[test]
+    fn yaml_tasks_reject_core_tag_with_wrong_case_value() {
+        // An explicit `!!bool` or `!!float` tag only accepts that type's
+        // YAML 1.2 Core spellings, so the tasks file is not valid YAML.
+        for (value, expected) in [
+            (
+                "!!bool tRUE",
+                "error: line 1 column 17: invalid boolean (strict mode expects true/false)\n \
+                 --> <input>:1:17\n  |\n1 | - Value: !!bool tRUE\n  |                 ^ \
+                 invalid boolean (strict mode expects true/false)",
+            ),
+            (
+                "!!float .NAn",
+                "error: line 1 column 18: invalid floating point\n --> <input>:1:18\n  |\n1 \
+                 | - Value: !!float .NAn\n  |                  ^ invalid floating point",
+            ),
+        ] {
+            let mut file = tempfile::NamedTempFile::with_suffix(".yaml").unwrap();
+            writeln!(file, "- Value: {value}").unwrap();
+            let arg = format!("file://{}", file.path().display());
+
+            let err = parse_tasks_arg(&arg).unwrap_err();
+
+            assert_eq!(err.to_string(), expected, "{value}");
         }
     }
 

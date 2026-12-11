@@ -152,7 +152,7 @@ fn resolve_python_interpreter() -> Option<PathBuf> {
 
 fn cli_command(args: &[&str]) -> Command {
     let mut cmd = Command::new(openjd_bin());
-    cmd.args(args).env("RUSTUP_TOOLCHAIN", "1.97.0");
+    cmd.args(args).env("RUSTUP_TOOLCHAIN", "1.98.0");
     if let Some(shim) = python_shim_dir() {
         // Only rewrite PATH when it's actually defined. If PATH is unset
         // (extremely rare), skip — prepending the shim to an empty PATH would
@@ -166,6 +166,71 @@ fn cli_command(args: &[&str]) -> Command {
         }
     }
     cmd
+}
+
+/// Runs `openjd run` on the `BareStep` step of `job_with_test_steps.yaml`
+/// with `--timestamp-format <format>` and `TZ` set to `tz`, then asserts that
+/// every timestamped log line (each line holding a tab) starts with a
+/// wall-clock timestamp in the zone `offset_seconds` east of UTC, falling
+/// within the run. The prefix must be `YYYY-MM-DDTHH:MM:SS.mmm`, followed by
+/// `Z` when `utc` is true and by nothing when it is false.
+fn assert_wall_clock_timestamps(format: &str, tz: &str, offset_seconds: i32, utc: bool) {
+    let tdir = templates_dir();
+    let before = jiff::Timestamp::now();
+    let output = cli_command(&[
+        "run",
+        tdir.join("job_with_test_steps.yaml").to_str().unwrap(),
+        "--step",
+        "BareStep",
+        "--timestamp-format",
+        format,
+        "--extensions",
+        "",
+    ])
+    .env("TZ", tz)
+    .output()
+    .expect("failed to execute openjd");
+    let after = jiff::Timestamp::now();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let shape = if utc {
+        "dddd-dd-ddTdd:dd:dd.dddZ"
+    } else {
+        "dddd-dd-ddTdd:dd:dd.ddd"
+    };
+    let zone = jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(offset_seconds).unwrap());
+    // Timestamps are truncated to milliseconds, so allow one second of slack
+    // on each side of the run.
+    let earliest = before - jiff::SignedDuration::from_secs(1);
+    let latest = after + jiff::SignedDuration::from_secs(1);
+    let prefixes: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(ts, _)| ts))
+        .collect();
+    assert!(
+        !prefixes.is_empty(),
+        "no timestamped lines, stdout: {stdout}"
+    );
+    for ts in prefixes {
+        let matches = ts.len() == shape.len()
+            && ts.chars().zip(shape.chars()).all(|(c, want)| match want {
+                'd' => c.is_ascii_digit(),
+                _ => c == want,
+            });
+        assert!(
+            matches,
+            "timestamp {ts:?} does not match {shape}, stdout: {stdout}"
+        );
+        let civil: jiff::civil::DateTime = ts.trim_end_matches('Z').parse().unwrap();
+        let instant = civil.to_zoned_datetime(zone.clone()).unwrap().timestamp();
+        assert!(
+            earliest <= instant && instant <= latest,
+            "timestamp {ts:?} at UTC offset {offset_seconds}s is {instant}, \
+             outside the run [{before}, {after}], stdout: {stdout}"
+        );
+    }
 }
 
 fn run_cli(args: &[&str]) -> (i32, String, String) {
@@ -446,6 +511,204 @@ mod common_params {
         let (code, stdout, stderr) = run_cli(&["run", template.to_str().unwrap(), "-p", &file_arg]);
         assert_eq!(code, 0, "should succeed. stderr: {stderr}");
         assert!(stdout.contains("DoTask FromFile"), "stdout: {stdout}");
+    }
+
+    /// A template that echoes FLOAT, STRING, INT and LIST[FLOAT] parameters.
+    fn number_params_template() -> NamedTempFile {
+        let mut f = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            f,
+            r#"specificationVersion: "jobtemplate-2023-09"
+extensions: [EXPR]
+name: test
+parameterDefinitions:
+  - {{name: F, type: FLOAT}}
+  - {{name: S, type: STRING}}
+  - {{name: I, type: INT}}
+  - {{name: L, type: "LIST[FLOAT]"}}
+steps:
+  - name: s1
+    script:
+      actions:
+        onRun:
+          command: echo
+          args: ["F={{{{Param.F}}}} S={{{{Param.S}}}} I={{{{Param.I}}}} L={{{{Param.L}}}}"]
+"#
+        )
+        .unwrap();
+        f
+    }
+
+    #[test]
+    fn test_params_json_numbers_are_numbers() {
+        // A FLOAT given as a JSON or YAML number is written as CPython's `repr`
+        // writes it, as a computed float is (Expression Language §1.3.4); the
+        // Python CLI passes the number itself to job creation, too. A STRING
+        // given a number gets that number's text, `str(1e20)` in Python.
+        let template = number_params_template();
+        let template = template.path().to_str().unwrap();
+        let expected = "F=2.0 S=1e+20 I=3 L=[2.0, 1e-05]";
+        let inline = r#"{"F": 2, "S": 1e20, "I": 3, "L": [2, 0.00001]}"#;
+        let mut json = NamedTempFile::with_suffix(".json").unwrap();
+        write!(json, "{inline}").unwrap();
+        let mut yaml = NamedTempFile::with_suffix(".yaml").unwrap();
+        writeln!(yaml, "{{F: 2, S: 1e20, I: 3, L: [2, 0.00001]}}").unwrap();
+        for arg in [
+            inline.to_string(),
+            format!("file://{}", json.path().display()),
+            format!("file://{}", yaml.path().display()),
+        ] {
+            let (code, stdout, stderr) = run_cli(&["run", template, "-p", &arg]);
+            assert_eq!(code, 0, "{arg}: stderr: {stderr}");
+            assert!(stdout.contains(expected), "{arg}: stdout: {stdout}");
+        }
+        for (number, text) in [
+            ("0.00001", "1e-05"),
+            ("1e-7", "1e-07"),
+            ("1e16", "1e+16"),
+            ("1e15", "1000000000000000.0"),
+            ("-0.0", "0.0"),
+            ("1.4757395258967641e+20", "1.4757395258967641e+20"),
+            // Integers outside the signed 64-bit range: serde_json holds the
+            // first two as a u64 and reads the third as a float.
+            ("9223372036854775808", "9.223372036854776e+18"),
+            ("18446744073709551615", "1.8446744073709552e+19"),
+            ("-9223372036854775809", "-9.223372036854776e+18"),
+        ] {
+            let arg = format!(r#"{{"F": {number}, "S": "s", "I": 1, "L": [{number}]}}"#);
+            let (code, stdout, stderr) = run_cli(&["run", template, "-p", &arg]);
+            assert_eq!(code, 0, "{arg}: stderr: {stderr}");
+            assert!(
+                stdout.contains(&format!("F={text} S=s I=1 L=[{text}]")),
+                "{arg}: stdout: {stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_params_large_integer_reaches_a_float_by_every_route() {
+        // An integer of 2^63 or more is the only number whose text depends on
+        // the CLI knowing the parameter is a FLOAT: a smaller one is an INT
+        // value that a FLOAT widens to the same float. So it checks that the
+        // FLOAT names reach the parser from the job template and from an
+        // environment template, through inline JSON and `file://` JSON and
+        // YAML, for `run` and `summary`.
+        let mut env = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            env,
+            r#"specificationVersion: environment-2023-09
+parameterDefinitions:
+  - {{name: EF, type: FLOAT}}
+environment:
+  name: Env
+  script:
+    actions:
+      onEnter:
+        command: echo
+        args: ["EF={{{{Param.EF}}}}"]
+"#
+        )
+        .unwrap();
+        let template = number_params_template();
+        let template = template.path().to_str().unwrap();
+        let env = env.path().to_str().unwrap();
+        let values =
+            r#"{"F": 18446744073709551615, "EF": 9223372036854775808, "S": "s", "I": 1, "L": []}"#;
+        let mut json = NamedTempFile::with_suffix(".json").unwrap();
+        write!(json, "{values}").unwrap();
+        let mut yaml = NamedTempFile::with_suffix(".yaml").unwrap();
+        writeln!(yaml, "{values}").unwrap();
+        for arg in [
+            values.to_string(),
+            format!("file://{}", json.path().display()),
+            format!("file://{}", yaml.path().display()),
+        ] {
+            let (code, stdout, stderr) =
+                run_cli(&["run", template, "--environment", env, "-p", &arg]);
+            assert_eq!(code, 0, "{arg}: stderr: {stderr}");
+            for want in ["F=1.8446744073709552e+19 S=s", "EF=9.223372036854776e+18"] {
+                assert!(stdout.contains(want), "{arg}: {want}: stdout: {stdout}");
+            }
+            let (code, stdout, stderr) =
+                run_cli(&["summary", template, "--environment", env, "-p", &arg]);
+            assert_eq!(code, 0, "{arg}: stderr: {stderr}");
+            assert!(
+                stdout.contains("F (FLOAT): 1.8446744073709552e+19"),
+                "{arg}: stdout: {stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_params_json_numbers_for_other_types_read_as_their_text() {
+        // Only a FLOAT changes when a number stays a number: every other type
+        // reads a JSON number as it reads the number's text.
+        let template = number_params_template();
+        let template = template.path().to_str().unwrap();
+        for (args, expected) in [
+            // A STRING gets the text Python's `str` gives.
+            (r#"{"F": 1, "S": 2, "I": 3, "L": []}"#, "S=2 I=3"),
+            (r#"{"F": 1, "S": 0.00001, "I": 3, "L": []}"#, "S=1e-05 I=3"),
+            (r#"{"F": 1, "S": -0.0, "I": 3, "L": []}"#, "S=-0.0 I=3"),
+            (
+                r#"{"F": 1, "S": 18446744073709551615, "I": 3, "L": []}"#,
+                "S=18446744073709551615 I=3",
+            ),
+        ] {
+            let (code, stdout, stderr) = run_cli(&["run", template, "-p", args]);
+            assert_eq!(code, 0, "{args}: stderr: {stderr}");
+            assert!(stdout.contains(expected), "{args}: stdout: {stdout}");
+        }
+        // An INT given a float, or an integer outside the signed 64-bit range,
+        // is refused, and the error quotes the number as written.
+        for (number, quoted) in [
+            ("3.0", "3.0"),
+            ("1e2", "100.0"),
+            ("9223372036854775808", "9223372036854775808"),
+            ("-9223372036854775809", "-9.223372036854776e+18"),
+        ] {
+            let args = format!(r#"{{"F": 1, "S": "s", "I": {number}, "L": []}}"#);
+            let (code, stdout, stderr) = run_cli(&["run", template, "-p", &args]);
+            assert_ne!(code, 0, "{args}: stdout: {stdout}");
+            let want = format!("Value '{quoted}' is not a valid integer or integer string.");
+            assert!(
+                stdout.contains(&want) || stderr.contains(&want),
+                "{args}: stdout: {stdout} stderr: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_params_string_values_keep_their_spelling() {
+        // A FLOAT given as a string keeps its spelling (Template Schemas §7.5),
+        // from Key=Value or as a JSON string.
+        let template = number_params_template();
+        let template = template.path().to_str().unwrap();
+        for args in [
+            vec![
+                "-p",
+                "F=2",
+                "-p",
+                "S=1e20",
+                "-p",
+                "I=3",
+                "-p",
+                "L=[2, \"1e20\"]",
+            ],
+            vec![
+                "-p",
+                r#"{"F": "2", "S": "1e20", "I": "3", "L": [2, "1e20"]}"#,
+            ],
+        ] {
+            let mut cli_args = vec!["run", template];
+            cli_args.extend(&args);
+            let (code, stdout, stderr) = run_cli(&cli_args);
+            assert_eq!(code, 0, "{args:?}: stderr: {stderr}");
+            assert!(
+                stdout.contains("F=2 S=1e20 I=3 L=[2.0, 1e20]"),
+                "{args:?}: stdout: {stdout}"
+            );
+        }
     }
 
     #[test]
@@ -797,6 +1060,45 @@ mod run_command {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// The session's own errors reach stdout, not only command output: here
+    /// the "Action failed to run" error for a command that cannot start.
+    #[test]
+    fn test_run_prints_session_errors() {
+        let command = "openjd-cli-test-no-such-command";
+        let mut f = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            f,
+            r#"specificationVersion: "jobtemplate-2023-09"
+name: NoStart
+steps:
+  - name: S
+    script:
+      actions:
+        onRun:
+          command: {command}
+"#
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run_cli(&["run", f.path().to_str().unwrap()]);
+        assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+        let prefix = format!("Action failed to run: Failed to start subprocess '{command}': ");
+        let line = stdout
+            .lines()
+            .filter_map(|l| l.split_once('\t').map(|(_, msg)| msg))
+            .find(|msg| msg.starts_with(&prefix));
+        let Some(line) = line else {
+            panic!("expected a line starting {prefix:?} in stdout: {stdout}");
+        };
+        // The reason after the prefix comes from the OS, except on Windows,
+        // where openjd looks the command up itself.
+        if cfg!(windows) {
+            assert_eq!(
+                line,
+                format!("{prefix}Could not find executable file: {command}")
+            );
+        }
+    }
 
     // --- test_do_run_success parametrized cases ---
 
@@ -1271,6 +1573,55 @@ mod run_command {
         assert!(stdout.contains("TASK_VAL:21"), "stdout: {stdout}");
         assert!(stdout.contains("EXIT_VAL:21"), "stdout: {stdout}");
         assert!(stdout.contains("EXIT_LABEL:item_21"), "stdout: {stdout}");
+    }
+
+    // --- Job Environments see job-level symbols ---
+
+    #[test]
+    fn test_job_env_variables_and_actions_see_job_name() {
+        let tdir = templates_dir();
+        let (code, stdout, stderr) = run_cli(&[
+            "run",
+            tdir.join("job_env_job_name.yaml").to_str().unwrap(),
+            "-p",
+            "Tag=t2",
+        ]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(stdout.contains("ENTER:JobEnv-t2:t2"), "stdout: {stdout}");
+        assert!(stdout.contains("TASK_VAR:JobEnv-t2/t2"), "stdout: {stdout}");
+        assert!(stdout.contains("EXIT:JobEnv-t2:t2"), "stdout: {stdout}");
+    }
+
+    #[test]
+    fn test_job_env_variable_referencing_job_name() {
+        let mut f = tempfile::NamedTempFile::with_suffix(".json").unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            br#"{"specificationVersion":"jobtemplate-2023-09","extensions":["EXPR"],"name":"TJ","jobEnvironments":[{"name":"JE","variables":{"V":"{{Job.Name}}"}}],"steps":[{"name":"S","script":{"actions":{"onRun":{"command":"python","args":["-c","import os; print('V=' + os.environ['V'])"]}}}}]}"#,
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run_cli(&["run", f.path().to_str().unwrap()]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(stdout.contains("V=TJ"), "stdout: {stdout}");
+    }
+
+    /// A step environment's script `let` bindings that reference job
+    /// parameters and a step-level binding, directly and through a chain,
+    /// resolve when the environment is entered.
+    #[test]
+    fn test_step_env_script_let_bindings_see_params() {
+        let tdir = templates_dir();
+        let (code, stdout, stderr) = run_cli(&[
+            "run",
+            tdir.join("step_env_script_let_param.yaml")
+                .to_str()
+                .unwrap(),
+        ]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(stdout.contains("ENTER_X:14|"), "stdout: {stdout}");
+        assert!(stdout.contains("ENTER_Y:15|"), "stdout: {stdout}");
+        assert!(stdout.contains("ENTER_Z:108|"), "stdout: {stdout}");
+        assert!(stdout.contains("RAN"), "stdout: {stdout}");
     }
 
     #[test]
@@ -2172,6 +2523,37 @@ mod context_aware_help {
     }
 
     #[test]
+    fn test_help_shows_a_list_default_as_its_json_text() {
+        // A list default displays as the JSON text `-p` accepts. A LIST[FLOAT] item
+        // written as a numeric string keeps its spelling as a JSON string.
+        let mut f = NamedTempFile::with_suffix(".json").unwrap();
+        write!(
+            f,
+            r#"{{
+            "specificationVersion": "jobtemplate-2023-09",
+            "extensions": ["EXPR"],
+            "name": "ListDefaults",
+            "parameterDefinitions": [
+                {{"name": "LF", "type": "LIST[FLOAT]", "default": [1.50, " 2.50"]}},
+                {{"name": "LI", "type": "LIST[INT]", "default": [" 1", 2]}}
+            ],
+            "steps": [{{"name": "S", "script": {{"actions": {{"onRun": {{"command": "echo"}}}}}}}}]
+        }}"#
+        )
+        .unwrap();
+        let (code, stdout, _stderr) = run_cli(&["run", f.path().to_str().unwrap(), "--help"]);
+        assert_eq!(code, 0);
+        assert!(
+            stdout.contains(r#"LF (LIST[FLOAT]) [default: [1.5,"2.50"]]"#),
+            "stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("LI (LIST[INT]) [default: [1,2]]"),
+            "stdout: {stdout}"
+        );
+    }
+
+    #[test]
     fn test_help_with_multiple_parameters() {
         let mut f = NamedTempFile::with_suffix(".json").unwrap();
         write!(f, r#"{{
@@ -2208,6 +2590,37 @@ mod context_aware_help {
             stdout.contains("PathParam (PATH) [required]"),
             "stdout: {stdout}"
         );
+    }
+
+    #[test]
+    fn test_help_writes_float_numbers_as_repr() {
+        // A FLOAT default and range given as numbers are written as a float
+        // value is, CPython's `repr`; a default given as a string keeps its
+        // spelling.
+        let mut f = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            f,
+            r#"specificationVersion: "jobtemplate-2023-09"
+name: FloatHelp
+parameterDefinitions:
+  - {{name: A, type: FLOAT, default: 2, minValue: 0, maxValue: 1e20}}
+  - {{name: B, type: FLOAT, default: "2.50", minValue: 0.00001}}
+  - {{name: C, type: FLOAT, maxValue: 1}}
+steps:
+  - name: s
+    script: {{actions: {{onRun: {{command: echo}}}}}}
+"#
+        )
+        .unwrap();
+        let (code, stdout, _stderr) = run_cli(&["run", f.path().to_str().unwrap(), "--help"]);
+        assert_eq!(code, 0);
+        for want in [
+            "A (FLOAT) [default: 2.0] (range: 0.0 to 1e+20)",
+            "B (FLOAT) [default: 2.50] (minimum: 1e-05)",
+            "C (FLOAT) [required] (maximum: 1.0)",
+        ] {
+            assert!(stdout.contains(want), "{want}: stdout: {stdout}");
+        }
     }
 
     #[test]
@@ -2319,7 +2732,8 @@ mod context_aware_help {
             stdout.contains("Ratio (FLOAT) [default: 0.5]"),
             "stdout: {stdout}"
         );
-        assert!(stdout.contains("range: 0 to 1"), "stdout: {stdout}");
+        // Written as a float value is (specs/cli/help.md).
+        assert!(stdout.contains("range: 0.0 to 1.0"), "stdout: {stdout}");
         assert!(
             stdout.contains("Username (STRING) [default: 'user']"),
             "stdout: {stdout}"
@@ -2643,6 +3057,48 @@ mod new_cli_options {
         assert!(stdout.contains("Running Task"), "stdout: {stdout}");
     }
 
+    /// `Task.RawParam.<name>` of a PATH task parameter is a string when the
+    /// value comes from `--task-param` or `--tasks`, as `openjd check` types
+    /// it and as it is when the CLI computes the tasks itself. The value has
+    /// no separator, so the host's path format writes it the same on every
+    /// host.
+    #[test]
+    fn test_run_task_param_path_raw_param_is_a_string() {
+        let mut f = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            f,
+            r#"specificationVersion: "jobtemplate-2023-09"
+extensions: [EXPR]
+name: raw-path
+steps:
+  - name: s1
+    parameterSpace:
+      taskParameterDefinitions:
+        - {{name: P, type: PATH, range: ["a.b"]}}
+    script:
+      actions:
+        onRun:
+          command: echo
+          args: ["RAW={{{{ Task.RawParam.P.upper() }}}}"]
+"#
+        )
+        .unwrap();
+        let path = f.path().to_str().unwrap();
+        let (code, _stdout, stderr) = run_cli(&["check", path]);
+        assert_eq!(code, 0, "check stderr: {stderr}");
+        for args in [
+            vec!["--task-param", "P=a.b"],
+            vec!["--tasks", r#"[{"P": "a.b"}]"#],
+            vec![],
+        ] {
+            let mut cmd = vec!["run", path, "--step", "s1"];
+            cmd.extend(args.iter().copied());
+            let (code, stdout, stderr) = run_cli(&cmd);
+            assert_eq!(code, 0, "{args:?}: stdout: {stdout} stderr: {stderr}");
+            assert!(stdout.contains("RAW=A.B"), "{args:?}: stdout: {stdout}");
+        }
+    }
+
     #[test]
     fn test_run_verbose_flag() {
         // --verbose should be accepted without error
@@ -2661,44 +3117,16 @@ mod new_cli_options {
 
     #[test]
     fn test_run_timestamp_format_utc() {
-        let tdir = templates_dir();
-        let (code, stdout, stderr) = run_cli(&[
-            "run",
-            tdir.join("job_with_test_steps.yaml").to_str().unwrap(),
-            "--step",
-            "BareStep",
-            "--timestamp-format",
-            "utc",
-            "--extensions",
-            "",
-        ]);
-        assert_eq!(code, 0, "stderr: {stderr}");
-        // UTC timestamps contain 'T' and 'Z'
-        assert!(
-            stdout.contains('T') && stdout.contains('Z'),
-            "Expected UTC timestamps, stdout: {stdout}"
-        );
+        // A non-UTC zone, so printing local time instead of UTC would fail.
+        assert_wall_clock_timestamps("utc", "<+0545>-5:45", 0, true);
     }
 
     #[test]
     fn test_run_timestamp_format_local() {
-        let tdir = templates_dir();
-        let (code, stdout, stderr) = run_cli(&[
-            "run",
-            tdir.join("job_with_test_steps.yaml").to_str().unwrap(),
-            "--step",
-            "BareStep",
-            "--timestamp-format",
-            "local",
-            "--extensions",
-            "",
-        ]);
-        assert_eq!(code, 0, "stderr: {stderr}");
-        // Local timestamps contain 'T' but not 'Z'
-        assert!(
-            stdout.contains('T'),
-            "Expected local timestamps, stdout: {stdout}"
-        );
+        // POSIX rule for a fixed UTC+05:45 zone, which jiff resolves from
+        // `TZ` on every platform without a time zone database. Printing UTC
+        // instead of local time would fall outside the run.
+        assert_wall_clock_timestamps("local", "<+0545>-5:45", 5 * 3600 + 45 * 60, false);
     }
 
     #[test]
@@ -2912,6 +3340,198 @@ steps:
             stderr.contains("more than once") || stderr.contains("duplicate"),
             "stderr: {stderr}"
         );
+    }
+
+    #[test]
+    fn test_task_param_numeric_values_ignore_white_space() {
+        // INT and FLOAT task parameter values are numeric strings: white
+        // space around the number (Unicode `White_Space`) is ignored
+        // (Template Schemas §7.5), from --task-param and from --tasks alike.
+        // White space inside the number, and characters that are not
+        // `White_Space`, are still errors, quoted as given.
+        let mut tmpl = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            tmpl,
+            r#"specificationVersion: jobtemplate-2023-09
+name: Padded
+steps:
+- name: S
+  parameterSpace:
+    taskParameterDefinitions:
+    - name: I
+      type: INT
+      range: [7]
+    - name: F
+      type: FLOAT
+      range: [2.5]
+    - name: S
+      type: STRING
+      range: [abc]
+  script:
+    actions:
+      onRun:
+        command: python
+        args: ["-c", "print('VALUES=[{{{{Task.Param.I}}}}][{{{{Task.Param.F}}}}][{{{{Task.Param.S}}}}]')"]
+"#
+        )
+        .unwrap();
+        let path = tmpl.path().to_str().unwrap();
+        // The whole -t argument is trimmed before it is split, so the STRING
+        // value has no outer spaces either.
+        let (code, stdout, stderr) = run_cli(&[
+            "run",
+            path,
+            "-t",
+            "I=\t7",
+            "-t",
+            "F=\u{a0}2.5",
+            "-t",
+            " S=abc ",
+            "--extensions",
+            "",
+        ]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stdout.contains("VALUES=[7][2.5][abc]"), "stdout: {stdout}");
+        for tasks in [
+            r#"[{"I": " 7\n", "F": "\t2.5 ", "S": "abc"}]"#,
+            r#"[{"I": "\u3000 7", "F": "2.5\u2028", "S": "abc"}]"#,
+        ] {
+            let (code, stdout, stderr) =
+                run_cli(&["run", path, "--tasks", tasks, "--extensions", ""]);
+            assert_eq!(code, 0, "{tasks}: stderr: {stderr}");
+            assert!(
+                stdout.contains("VALUES=[7][2.5][abc]"),
+                "{tasks}: stdout: {stdout}"
+            );
+        }
+        let (code, _stdout, stderr) = run_cli(&[
+            "run",
+            path,
+            "-t",
+            "I=7 0",
+            "-t",
+            "F=2.5",
+            "-t",
+            "S=abc",
+            "--extensions",
+            "",
+        ]);
+        assert_ne!(code, 0, "white space inside the number should fail");
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l == "ERROR: Task parameter 'I': expected INT, got '7 0'"),
+            "stderr: {stderr}"
+        );
+        // Inline JSON, so the value keeps white space at both ends.
+        for (i, f, expected) in [
+            (
+                " 7 0 ",
+                "2.5",
+                "Task parameter 'I': expected INT, got ' 7 0 '",
+            ),
+            (
+                "\\u001c7",
+                "2.5",
+                "Task parameter 'I': expected INT, got '\u{1c}7'",
+            ),
+            (
+                "\\u200b7",
+                "2.5",
+                "Task parameter 'I': expected INT, got '\u{200b}7'",
+            ),
+            (
+                "7",
+                " 2.5x\\t",
+                "Task parameter 'F': expected FLOAT, got ' 2.5x\t'",
+            ),
+            (
+                "7",
+                "2.5\\u001f",
+                "Task parameter 'F': expected FLOAT, got '2.5\u{1f}'",
+            ),
+            (
+                "7",
+                "\\ufeff2.5",
+                "Task parameter 'F': expected FLOAT, got '\u{feff}2.5'",
+            ),
+            (
+                "7",
+                " inf ",
+                "Task parameter 'F': value must be finite, got ' inf '",
+            ),
+        ] {
+            let tasks = format!(r#"[{{"I": "{i}", "F": "{f}", "S": "abc"}}]"#);
+            let (code, _stdout, stderr) =
+                run_cli(&["run", path, "--tasks", &tasks, "--extensions", ""]);
+            assert_ne!(code, 0, "{tasks} should fail");
+            let expected = format!("ERROR: {expected}");
+            assert!(
+                stderr.lines().any(|l| l == expected),
+                "{tasks}: stderr: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_job_param_numeric_values_ignore_white_space() {
+        // A string value for an INT or FLOAT job parameter is a numeric
+        // string (Template Schemas §7.5). `-p K=V` trims the whole argument
+        // before it splits it, so its error quotes the value without the
+        // trailing white space; inline JSON keeps the value as given.
+        let mut tmpl = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            tmpl,
+            r#"specificationVersion: jobtemplate-2023-09
+name: Padded
+parameterDefinitions:
+- name: N
+  type: INT
+- name: F
+  type: FLOAT
+steps:
+- name: S
+  script:
+    actions:
+      onRun:
+        command: python
+        args: ["-c", "print('VALUES=[{{{{Param.N}}}}][{{{{Param.F}}}}]')"]
+"#
+        )
+        .unwrap();
+        let path = tmpl.path().to_str().unwrap();
+        let (code, stdout, stderr) = run_cli(&[
+            "run",
+            path,
+            "-p",
+            "N=\u{3000}7",
+            "-p",
+            r#"{"F": " 2.50\t"}"#,
+            "--extensions",
+            "",
+        ]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stdout.contains("VALUES=[7][2.50]"), "stdout: {stdout}");
+        // A parameter file keeps the value as given, too.
+        let mut params = NamedTempFile::with_suffix(".json").unwrap();
+        write!(params, r#"{{"N": " 7x "}}"#).unwrap();
+        let params_arg = format!("file://{}", params.path().display());
+        for (n, quoted) in [
+            (" N= 7x ", "' 7x'"),
+            (r#"{"N": " 7x "}"#, "' 7x '"),
+            (params_arg.as_str(), "' 7x '"),
+        ] {
+            let (code, _stdout, stderr) =
+                run_cli(&["run", path, "-p", n, "-p", "F=2.5", "--extensions", ""]);
+            assert_ne!(code, 0, "{n} should fail");
+            let expected = format!(
+                "ERROR: Validation error: Parameter 'N': Value {quoted} is not a valid integer or integer string."
+            );
+            assert!(
+                stderr.lines().any(|l| l == expected),
+                "{n}: stderr: {stderr}"
+            );
+        }
     }
 
     #[test]
@@ -3158,6 +3778,141 @@ steps:
             "stdout: {stdout}"
         );
         assert!(stdout.contains(r#""name": "JsonJob""#), "stdout: {stdout}");
+    }
+
+    #[test]
+    fn test_summary_counts_tasks_beyond_2_pow_32() {
+        // Task counts are u64 on every target; 5e9 is past what a 32-bit
+        // usize can count. The range is text, so nothing lists its values.
+        let mut f = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            f,
+            r#"specificationVersion: "jobtemplate-2023-09"
+extensions: [TASK_CHUNKING]
+name: BigJob
+steps:
+  - name: S1
+    parameterSpace:
+      taskParameterDefinitions:
+        - name: F
+          type: CHUNK[INT]
+          range: "1-5000000000"
+          chunks:
+            defaultTaskCount: 1000000000
+            rangeConstraint: CONTIGUOUS
+    script:
+      actions:
+        onRun:
+          command: echo
+"#
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run_cli(&["summary", f.path().to_str().unwrap()]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(
+            stdout.contains("Total tasks: 5000000000\n"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("'S1' (5000000000 total Tasks)"),
+            "stdout: {stdout}"
+        );
+        let (code, stdout, stderr) =
+            run_cli(&["summary", f.path().to_str().unwrap(), "--output", "json"]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(json["total_tasks"], 5_000_000_000u64, "stdout: {stdout}");
+        assert_eq!(json["steps"][0]["total_tasks"], 5_000_000_000u64);
+    }
+
+    #[test]
+    fn test_summary_rejects_a_total_beyond_u64() {
+        // Two steps of (2^63 - 1) * 2 tasks: each count fits a u64, the
+        // total does not. A wrapped sum printed 18446744073709551612.
+        let mut f = NamedTempFile::with_suffix(".yaml").unwrap();
+        let step = |name: &str| {
+            format!(
+                r#"  - name: {name}
+    parameterSpace:
+      taskParameterDefinitions:
+        - name: A
+          type: INT
+          range: "1-9223372036854775807"
+        - name: B
+          type: INT
+          range: "1-2"
+    script:
+      actions:
+        onRun:
+          command: echo
+"#
+            )
+        };
+        write!(
+            f,
+            "specificationVersion: \"jobtemplate-2023-09\"\nname: HugeJob\nsteps:\n{}{}",
+            step("S1"),
+            step("S2")
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run_cli(&["summary", f.path().to_str().unwrap()]);
+        assert_ne!(code, 0, "stdout: {stdout}");
+        assert!(
+            stderr.contains(
+                "Job 'HugeJob' has more than 18446744073709551615 tasks in total, \
+                 so the total cannot be reported."
+            ),
+            "stderr: {stderr}"
+        );
+        // One step alone is reported exactly.
+        let (code, stdout, stderr) =
+            run_cli(&["summary", f.path().to_str().unwrap(), "--step", "S1"]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(
+            stdout.contains("Total tasks: 18446744073709551614\n"),
+            "stdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn test_summary_rejects_a_step_beyond_u64() {
+        // 9 chunks x 3 values is a valid job, but one task per value is
+        // about 2.77e19 tasks, past u64::MAX. The count must not wrap to 1.
+        let mut f = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            f,
+            r#"specificationVersion: "jobtemplate-2023-09"
+extensions: [TASK_CHUNKING]
+name: HugeStep
+steps:
+  - name: S
+    parameterSpace:
+      taskParameterDefinitions:
+        - name: F
+          type: CHUNK[INT]
+          range: "-4611686018427387903-4611686018427387903"
+          chunks:
+            defaultTaskCount: 4611686018427387903
+            rangeConstraint: CONTIGUOUS
+        - name: G
+          type: INT
+          range: "1-3"
+    script:
+      actions:
+        onRun:
+          command: echo
+"#
+        )
+        .unwrap();
+        let want = "ERROR: Step 'S': Validation error: Total parameter space size \
+                    overflow: the product of parameter dimensions is too large.";
+        for args in [vec![], vec!["--step", "S"]] {
+            let mut cmd = vec!["summary", f.path().to_str().unwrap()];
+            cmd.extend(args);
+            let (code, stdout, stderr) = run_cli(&cmd);
+            assert_ne!(code, 0, "stdout: {stdout}");
+            assert!(stderr.contains(want), "stderr: {stderr}");
+        }
     }
 
     #[test]
@@ -3904,6 +4659,124 @@ steps:
         assert!(
             stdout.contains("passes validation checks"),
             "stdout: {stdout}"
+        );
+    }
+}
+
+/// A literal path in a host-scope field is resolved by the worker, in its
+/// own path format, so `check` and `run`'s validation don't fold it in
+/// POSIX: `C:\a\5` has the name `5` on Windows (openjd-rs#377).
+mod host_scope_literal_paths {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn template() -> NamedTempFile {
+        let mut f = NamedTempFile::with_suffix(".yaml").unwrap();
+        write!(
+            f,
+            r#"specificationVersion: jobtemplate-2023-09
+extensions: [EXPR]
+name: J
+steps:
+  - name: S
+    script:
+      actions:
+        onRun:
+          command: python
+          args: ["-c", "print('VALUE:{{{{ int(path(\"C:\\\\a\\\\5\").name) }}}}')"]
+"#
+        )
+        .unwrap();
+        f
+    }
+
+    #[test]
+    fn check_accepts_a_windows_path_literal() {
+        let f = template();
+        let (code, stdout, stderr) = run_cli(&["check", f.path().to_str().unwrap()]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stdout.contains("passes validation checks"),
+            "stdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn run_resolves_a_path_literal_in_the_worker_format() {
+        let f = template();
+        let (code, stdout, stderr) = run_cli(&["run", f.path().to_str().unwrap()]);
+        if cfg!(windows) {
+            assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+            assert!(stdout.contains("VALUE:5"), "stdout: {stdout}");
+        } else {
+            // A POSIX worker reads `C:\a\5` as one component, so the run
+            // fails; validation passed.
+            assert_ne!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+            assert!(
+                !stderr.contains("validation error"),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+            assert!(
+                stdout.contains(
+                    "Action failed to run: Failed to resolve argument: Cannot convert \
+                     'C:\\a\\5' to int\n  int(path(\"C:\\\\a\\\\5\").name)\n  \
+                     ^~~~~~~~~~~~~~~~~~~~~~~~~~\n"
+                ),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+        }
+    }
+}
+
+// ============================================================
+// The ENV_PARAMS gate
+// ============================================================
+
+/// ENV_PARAMS (RFC 0010) is not supported yet. openjd-model accepts it only
+/// for a caller that sets `CallerLimits::accept_unreleased_env_params`,
+/// which the CLI never does, and its default allowlist,
+/// `ModelExtension::ALL`, does not name it. So `openjd check` rejects a
+/// Job Template or an Environment Template that lists it, with exactly the
+/// output of a CLI that does not know the name.
+mod env_params_gate {
+    use super::*;
+
+    #[test]
+    fn check_rejects_a_template_that_lists_env_params() {
+        for (file, model) in [
+            ("job.yaml", "JobTemplate"),
+            ("environment.yaml", "EnvironmentTemplate"),
+        ] {
+            let template = templates_dir().join("env_params_gate").join(file);
+            let (code, stdout, stderr) = run_cli(&["check", template.to_str().unwrap()]);
+            assert_eq!(code, 1, "{file}: stdout: {stdout}\nstderr: {stderr}");
+            assert_eq!(stdout, "", "{file}");
+            assert_eq!(
+                stderr,
+                format!(
+                    "ERROR: Model validation error: 1 validation error for {model}\n\
+                     extensions:\n\tUnsupported extension names: ENV_PARAMS\n"
+                ),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_rejects_env_params_in_extensions() {
+        let template = templates_dir().join("env_params_gate").join("job.yaml");
+        let (code, stdout, stderr) = run_cli(&[
+            "check",
+            template.to_str().unwrap(),
+            "--extensions",
+            "ENV_PARAMS,EXPR",
+        ]);
+        assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            "ERROR: Unsupported Open Job Description extension(s): ENV_PARAMS\n"
         );
     }
 }

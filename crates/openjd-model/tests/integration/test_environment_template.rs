@@ -33,6 +33,17 @@ fn check_env_err(s: &str, expected: &[&str]) {
     }
 }
 
+/// Decode `s` and compare the whole error text with `expected`.
+fn check_env_err_exact(s: &str, expected: &str) {
+    let v = yaml_val(s);
+    let err = decode_environment_template(v, None, &CallerLimits::default())
+        .expect_err(&format!("Expected error for: {s}"));
+    assert_eq!(
+        err.to_string(),
+        format!("Model validation error: {expected}")
+    );
+}
+
 // ══════════════════════════════════════════════════════════════
 // Success cases — EnvironmentTemplate
 // ══════════════════════════════════════════════════════════════
@@ -268,16 +279,15 @@ fn test_discriminator_works() {
 
 #[test]
 fn test_empty_parameters() {
-    check_env_err(
+    check_env_err_exact(
         r#"{
         "specificationVersion": "environment-2023-09",
         "parameterDefinitions": [],
         "environment": {"name": "Foo", "script": {"actions": {"onEnter": {"command": "foo"}}}}
     }"#,
-        &[
-            "1 validation error for EnvironmentTemplate\n",
-            "parameterDefinitions, if provided, must contain at least one element.",
-        ],
+        "1 validation error for EnvironmentTemplate\n\
+         parameterDefinitions:\n\
+         \tif provided, must contain at least one element.",
     );
 }
 
@@ -294,27 +304,25 @@ fn test_too_many_parameters() {
     }}"#,
         params.join(",")
     );
-    check_env_err(
+    check_env_err_exact(
         &s,
-        &[
-            "1 validation error for EnvironmentTemplate\n",
-            "parameterDefinitions must not contain more than 50 elements.",
-        ],
+        "1 validation error for EnvironmentTemplate\n\
+         parameterDefinitions:\n\
+         \tmust not contain more than 50 elements.",
     );
 }
 
 #[test]
 fn test_duplicate_parameter_names() {
-    check_env_err(
+    check_env_err_exact(
         r#"{
         "specificationVersion": "environment-2023-09",
         "parameterDefinitions": [{"name": "P", "type": "INT"}, {"name": "P", "type": "INT"}],
         "environment": {"name": "Foo", "script": {"actions": {"onEnter": {"command": "foo"}}}}
     }"#,
-        &[
-            "1 validation error for EnvironmentTemplate\n",
-            "Duplicate parameter name: 'P'",
-        ],
+        "1 validation error for EnvironmentTemplate\n\
+         parameterDefinitions[1]:\n\
+         \tduplicate parameter name: 'P'",
     );
 }
 
@@ -322,17 +330,17 @@ fn test_duplicate_parameter_names() {
 // Failure cases — Environment validation errors
 // ══════════════════════════════════════════════════════════════
 
+/// The rule is reported once.
 #[test]
 fn test_env_missing_script_and_variables() {
-    check_env_err(
-        r#"{
-        "specificationVersion": "environment-2023-09",
-        "environment": {"name": "Foo"}
-    }"#,
-        &[
-            "validation errors for EnvironmentTemplate\n",
-            "environment:\n\tmust have at least one of 'script' or 'variables'.",
-        ],
+    let v = yaml_val(
+        r#"{"specificationVersion": "environment-2023-09", "environment": {"name": "Foo"}}"#,
+    );
+    let err = decode_environment_template(v, None, &CallerLimits::default()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Model validation error: 1 validation error for EnvironmentTemplate\nenvironment:\n\t\
+         must have at least one of 'script' or 'variables'."
     );
 }
 
@@ -1027,7 +1035,7 @@ fn env_template_job_name_requires_expr() {
 // ══════════════════════════════════════════════════════════════
 // Environment template 'let' bindings — ported from Python
 // EnvironmentTemplate let-binding extension validation tests
-// (previously skipped; see test_let_bindings.rs).
+// (see also test_let_bindings.rs).
 // ══════════════════════════════════════════════════════════════
 
 #[test]
@@ -1154,6 +1162,28 @@ fn env_template_complex_expr_in_variables_requires_expr() {
         "environment": {"name": "Foo", "variables": {"V": "{{ Param.P + 1 }}"}}
     }"#,
         &["environment -> variables -> V:\n\tcomplex expressions require the EXPR extension."],
+    );
+}
+
+/// An action's `timeout` is a template-scope format string, and needs EXPR
+/// for more than a bare reference, as the host-resolved fields do.
+#[test]
+fn env_template_complex_expr_in_timeout_requires_expr() {
+    let v = yaml_val(
+        r#"{
+        "specificationVersion": "environment-2023-09",
+        "extensions": ["FEATURE_BUNDLE_1"],
+        "parameterDefinitions": [{"name": "P", "type": "INT", "default": 1}],
+        "environment": {"name": "Foo", "script": {"actions": {"onEnter": {"command": "echo", "timeout": "{{ Param.P + 1 }}"}}}}
+    }"#,
+    );
+    let err = decode_environment_template(v, Some(&["FEATURE_BUNDLE_1"]), &CallerLimits::default())
+        .expect_err("Expected validation error");
+    assert_eq!(
+        err.to_string(),
+        "Model validation error: 1 validation error for EnvironmentTemplate\n\
+         environment -> script -> actions -> onEnter -> timeout:\n\t\
+         complex expressions require the EXPR extension."
     );
 }
 

@@ -62,9 +62,21 @@ EXPR extension variants (§2.9–2.16):
 Common methods on all variants:
 - `name() -> &str`
 - `job_param_type() -> JobParameterType`
-- `default_value() -> Option<String>` — Returns the default as a string representation
+- `default_value() -> Option<String>` — Returns the default as text job creation parses: the value
+  for a scalar, JSON for a list. A `LIST[FLOAT]` item written as a numeric string is a JSON string
+  holding its spelling (`[1.5,"2.50"]`), so a reader of the JSON must accept a number or a string
+  for each item
 - `check_constraints(&ExprValue) -> Result<(), String>` — Runtime value validation
-- `validate_definition(&EffectiveLimits) -> Result<(), Vec<String>>` — Template-level consistency (accumulates errors)
+- `validate_definition(&EffectiveLimits) -> Result<(), Vec<String>>` — Template-level checks of the definition (accumulates errors)
+
+A FLOAT default given as a string keeps its spelling in `default_value` (Template Schemas §7.5).
+One given as a YAML or JSON number is written by `openjd_expr::value::format_float`, CPython's
+`repr` (Expression Language §1.3.4), so `default: 2` is `"2.0"` and `default: 1e20` is `"1e+20"`.
+A `LIST[FLOAT]` default is JSON, and job creation reads a number item back as the same `f64`
+(serde_json's `float_roundtrip` feature), so it too is written as `repr` writes it. This applies
+with or without the EXPR extension. **Divergence from openjd-model-for-python:** the pure-Python
+model reads a FLOAT number default as a `Decimal` and writes it with `Decimal`'s `str`
+(`default: 2` is `2`, `default: 1.0e+20` is `1E+20`, `default: 0.00001` is `0.00001`).
 
 ### Constraint Checking vs Definition Validation
 
@@ -73,15 +85,41 @@ Common methods on all variants:
 > byte length. For example, the string "aéb" has length 3 (three characters), not 4
 > (its UTF-8 byte length). This applies to both `check_constraints` (runtime) and
 > `validate_definition` (template-time) checks for STRING and PATH parameters.
+>
+> **RANGE_EXPR lengths:** `check_constraints` checks a RANGE_EXPR string against `minLength`
+> and `maxLength` as written, and a `range_expr` value, which has no other spelling, in
+> canonical form. Template validation and job creation check a RANGE_EXPR's lengths only
+> under the §2.10 rule for a document that lists `ENV_PARAMS`: the value as written and its
+> canonical form must both satisfy them, for the `default` of a Job Parameter declared in such
+> a document (template validation), and in `preprocess_job_parameters` against the merged
+> lengths of the definitions whose document lists `ENV_PARAMS`, since each merged definition
+> keeps its own document's rule. Every Environment parameter value that template validation
+> checks is checked both ways too (§4.5 item 4). In a document that does not list `ENV_PARAMS`,
+> they check no RANGE_EXPR length: `validate_definition` does not check the
+> `default`, so an EXPR-only template accepts `default: "1,2,3"` with `maxLength: 3`.
+> `preprocess_job_parameters` reads a value submitted as a number as written in the string it
+> is parsed from, so `5` is checked as `'5'`. One crate-private function applies the rule for
+> a definition and for a merged definition. The messages name the spelling checked:
+> "Parameter 'R': value '1,2,3' length 5 exceeds maximum 3", or "... canonical form '1,3'
+> length 3 is less than minimum 4", with " (default)" after a `default`'s. openjd-model-for-python's
+> RANGE_EXPR definition does not read `minLength` or `maxLength`, so it accepts a `default`
+> or a value of any length; openjd-rs follows Template Schemas §2.10 with `ENV_PARAMS`.
 
 These are two distinct operations:
 
-- **`check_constraints`** runs at `preprocess_job_parameters` time against user-provided values.
-  It checks: value within min/max range, value in allowedValues, string length within bounds.
+- **`check_constraints`** checks a value against the definition's own constraints: value within
+  min/max range, value in allowedValues, string length within bounds. Job creation applies the
+  same checks to user-provided values through the merged definition
+  (`MergedParameterDefinition::check_constraints`, called by `preprocess_job_parameters` and
+  `create_job`).
 
-- **`validate_definition`** runs during template validation (Pass 3). It checks: min ≤ max,
-  minLength ≤ maxLength, default satisfies own constraints, allowedValues entries satisfy
-  constraints, UI control is compatible with other fields.
+- **`validate_definition`** runs during template validation (pass 6). For every type it checks
+  that the default satisfies the definition's constraints and that the UI control is compatible
+  with the other fields. For STRING, PATH, INT and FLOAT it also checks that the constraints are
+  consistent: min ≤ max, minLength ≤ maxLength, and allowedValues non-empty. STRING, PATH and
+  FLOAT also check each allowed value against those bounds; INT does not.
+  For BOOL, RANGE_EXPR and the LIST types it does not check that consistency, so a RANGE_EXPR
+  with `minLength: 5`, `maxLength: 3` and no `default` passes template validation.
 
 ## Task Parameter Types
 
@@ -151,16 +189,62 @@ PATH parameters have special handling throughout the pipeline:
 4. **LIST[PATH]**: Each element is resolved as in item 3 (§2.12). `RawParam.X` for `LIST[PATH]`
    is `list(STRING)` holding the resolved elements, not `list(PATH)`.
 
+5. **Defaults at template validation with `ENV_PARAMS`** (§2.2, §2.12): in a document that lists
+   `ENV_PARAMS`, template validation applies item 3's default rules to a literal PATH `default`
+   and to each LIST[PATH] `default` element, with both POSIX and Windows paths, through the same
+   resolver. The Job Template's directory is not known then, so the resolver is given stand-ins:
+   `/a` and `/b` for POSIX, `C:\a` and `C:\b` for Windows, each one component below its root.
+   Two per format catch a default that walks up and back into a directory of the stand-in's
+   name (`../a/x`). The check does not depend on `allow_template_dir_walk_up`, which keeps its
+   effect for documents without `ENV_PARAMS`; a validated `ENV_PARAMS` document has no default
+   the option would accept and the rules reject, so for it the option decides only whether a
+   relative `job_template_dir` is accepted. The message is job creation's, followed by
+   `With the ENV_PARAMS extension, a default must follow these rules with both POSIX and Windows
+   paths, and this one breaks them with <POSIX|Windows> paths.`, naming POSIX when the default
+   breaks the rules with both.
+
 ## Value Coercion
 
 `preprocess_job_parameters` coerces input values to target types. The coercion rules handle
 two input modes:
 
 - **CLI input** (string values): Parsed via `coerce_from_str` — handles numeric parsing,
-  boolean aliases (`yes`/`no`/`on`/`off`/`1`/`0`), JSON list parsing for list types.
+  boolean aliases (`yes`/`no`/`on`/`off`/`1`/`0`), JSON list parsing for list types. An INT or
+  FLOAT value is an `<intstring>` or `<floatstring>`, so white space around the number is
+  ignored (Template Schemas §7.5): `" 7 "` is `7`, and a FLOAT keeps its text without the white
+  space. White space is the Unicode `White_Space` property (what `str::trim` removes). Errors
+  quote the value as given (`Value ' 7 x' is not a valid integer or integer string.`). A
+  template's own numeric strings (`default`, `minValue`, `maxValue`, `allowedValues`, and a list
+  parameter's `default` items and `item` constraints, Template Schemas §2.13, §2.14, §2.16) are
+  trimmed the same way when they are decoded (`FlexInt`, `FlexFloat`). A FLOAT default, and a
+  `LIST[FLOAT]` default item, written as a string keeps its spelling without the white space:
+  `default: [1.50, " 2.50"]` is `[1.5, 2.50]` (`default_value` writes the string item back as a
+  JSON string). The string the public `JobIntParameterDefinition::check_constraints` and
+  `JobFloatParameterDefinition::check_constraints` parse is trimmed too (job creation itself
+  checks the merged definition, which receives the coerced value). A string element of a `LIST[INT]`,
+  `LIST[FLOAT]` or `LIST[LIST[INT]]` value goes through the same coercion, so
+  `["1", " 2 "]` is `[1, 2]`. **Divergence from openjd-model-for-python:** Python requires
+  the elements of a list value, the items of a list parameter's `default`, and the `item`
+  constraints of a `LIST[INT]` or `LIST[LIST[INT]]`, to be numbers, and rejects a string
+  (`list items must be integers, got str`). It accepts numeric strings in `LIST[FLOAT]` item
+  constraints, which it reads as `Decimal`.
 
 - **Library input** (typed ExprValue): Validated via `coerce_to_job_parameter_type` — checks type
-  compatibility, performs numeric widening (int → float), validates list element types.
+  compatibility, performs numeric widening (int → float), validates list element types. A native
+  list under `LIST[INT]`, `LIST[FLOAT]` or `LIST[LIST[INT]]` is coerced element by element through
+  the same rule as the JSON text form (`coerce_list_elements`), so `[" 1", "2 "]` as a list of
+  strings is `[1, 2]`, exactly as the text `'[" 1", "2 "]'` is, and a FLOAT string keeps its
+  spelling. A list of lists is always rebuilt this way, so it comes out as `list[list[int]]` even
+  when empty. The other list types still need their exact list variant: a `ListPath` value is
+  refused for `LIST[STRING]` and `LIST[PATH]` by design. **Known gaps:** a native `LIST[BOOL]`
+  value is not coerced element by element, so a native list of `"true"` strings is refused while
+  the text `'["true"]'` is accepted. A native path element under an INT or FLOAT element type
+  (`LIST[INT]`, `LIST[FLOAT]`, or an inner list of `LIST[LIST[INT]]`) is refused
+  (`item[0]: Cannot coerce path to INT`), while the same text in JSON is a number. A JSON number
+  is read as an `f64`, so `'[1.50]'` is `[1.5]` while a native float keeps `1.50`; the values are
+  equal, but an error quotes each form's text (`'1.50'` against `'1.5'`). An element error names the element in either form
+  (`item[1]: Value '1 000' is not a valid integer or integer string.`, or `item[1][0]: ...` in a
+  `LIST[LIST[INT]]`).
 
 ## Validation Context and Extension Effects
 
@@ -191,14 +275,18 @@ Numeric limits derived from context. FEATURE_BUNDLE_1 raises many limits:
 | `max_task_param_range_len` | 1024 | 1024 |
 | `max_task_param_string_len` | 1024 | 1024 |
 | `max_job_param_string_len` | 1024 | 1024 |
-| `max_command_len` | 1024 | 1024 |
-| `max_description_len` | 2048 | 2048 |
 
 `max_task_param_range_len` applies to the **list** forms of a task parameter
 range only — `<IntRangeList>` (§3.4.1.1), `<FloatRangeList>` (§3.4.1.2) and
 `<StringRangeList>` (§3.4.1.3). §3.4.1.1.1 `<IntRangeExpr>` states no element
 cap, so an expression's expansion is unbounded here; a host that needs to bound
 fan-out uses `CallerLimits::max_task_count`.
+
+There is no baseline limit on an action `command`: Template Schemas §5.1
+`<CommandString>` imposes no maximum length. A host can bound the final resolved
+`command` and each `args` entry with the opt-in
+`CallerLimits::max_resolved_arg_len`; for a literal command, that directly caps
+its length during template validation.
 
 ### EffectiveRules
 

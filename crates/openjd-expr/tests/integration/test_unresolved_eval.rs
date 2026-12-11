@@ -195,6 +195,160 @@ fn ifelse_unknown_condition_both_fail() {
     assert_err_w("X + 'a' if cond else Y * 'b'", &st, &["Both branches fail"]);
 }
 
+// 2026-02 "Conditional Expressions with Unknown Conditions": branches that
+// give the same known value give that value, `c if U else c` is `c`.
+
+#[test]
+fn ifelse_unknown_condition_equal_branches_is_that_value() {
+    let st = st_unresolved(vec![("cond", "bool")]);
+    assert_eq!(
+        eval_u("false if cond else false", &st),
+        ExprValue::Bool(false)
+    );
+    assert_eq!(eval_u("true if cond else true", &st), ExprValue::Bool(true));
+    assert_eq!(
+        eval_u("'a' if cond else 'a'", &st),
+        ExprValue::String("a".into())
+    );
+    assert_eq!(
+        eval_u("[1, 2] if cond else [1, 2]", &st),
+        eval_u("[1, 2]", &st)
+    );
+    assert_eq!(eval_u("(1 + 1) if cond else 2", &st), ExprValue::Int(2));
+    // Nested: the inner conditional is known, so the outer one is too.
+    assert_eq!(
+        eval_u("(1 if cond else 1) if cond else 1", &st),
+        ExprValue::Int(1)
+    );
+}
+
+/// A condition of type `any` may be no boolean, which a run rejects, so
+/// equal branches give only their type.
+#[test]
+fn ifelse_any_condition_equal_branches_stay_unresolved() {
+    let st = st_unresolved(vec![("cond", "any")]);
+    assert_eq!(
+        eval_u("1 if cond else 1", &st).expr_type(),
+        tp("unresolved[int]")
+    );
+}
+
+#[test]
+fn ifelse_unknown_condition_different_branches_stay_unresolved() {
+    let st = st_unresolved(vec![("cond", "bool")]);
+    assert_eq!(
+        eval_u("true if cond else false", &st).expr_type(),
+        tp("unresolved[bool]")
+    );
+    // Equal as numbers, but of different types.
+    assert_eq!(
+        eval_u("1 if cond else 1.0", &st).expr_type(),
+        tp("unresolved[int | float]")
+    );
+    // The same float written with different text (§1.3.4).
+    let mut st = st_unresolved(vec![("cond", "bool")]);
+    st.set(
+        "A",
+        ExprValue::Float(openjd_expr::value::Float64::with_str(3.1, "3.10".into()).unwrap()),
+    )
+    .unwrap();
+    st.set(
+        "B",
+        ExprValue::Float(openjd_expr::value::Float64::with_str(3.1, "3.1".into()).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        eval_u("A if cond else B", &st).expr_type(),
+        tp("unresolved[float]")
+    );
+    assert_eq!(
+        eval_u("[A] if cond else [B]", &st).expr_type(),
+        tp("unresolved[list[float]]")
+    );
+    assert_eq!(
+        eval_u("[[A]] if cond else [[B]]", &st).expr_type(),
+        tp("unresolved[list[list[float]]]")
+    );
+    assert_eq!(eval_u("A if cond else A", &st).to_display_string(), "3.10");
+    // An unresolved branch is never known, even beside an equal type.
+    let st = st_unresolved(vec![("cond", "bool"), ("X", "int")]);
+    assert_eq!(
+        eval_u("X if cond else X", &st).expr_type(),
+        tp("unresolved[int]")
+    );
+}
+
+#[test]
+fn ifelse_equal_path_branches_need_the_same_text() {
+    let st = |a: ExprValue, b: ExprValue| {
+        let mut st = st_unresolved(vec![("cond", "bool")]);
+        st.set("A", a).unwrap();
+        st.set("B", b).unwrap();
+        st
+    };
+    let posix = |v: &str| ExprValue::new_path(v, PathFormat::Posix);
+    // The paths are POSIX, so evaluate in the POSIX format on every host:
+    // the default format is Windows on Windows, which rejects each read.
+    let eval_u = |e: &str, st: &SymbolTable| {
+        ParsedExpression::new(e)
+            .unwrap()
+            .with_path_format(PathFormat::Posix)
+            .evaluate(&[st])
+            .unwrap()
+    };
+    // The same path: known.
+    let same = st(posix("/a/b"), posix("/a/b"));
+    assert_eq!(eval_u("A if cond else B", &same), posix("/a/b"));
+    assert_eq!(eval_u("[A] if cond else [B]", &same), eval_u("[A]", &same));
+    // A different path: not known. (A path of another format than the
+    // evaluator's is rejected when it is read, so it cannot reach the
+    // comparison.)
+    for (a, b) in [(posix("/a/b"), posix("/a/c")), (posix("a"), posix("a/"))] {
+        let st = st(a, b);
+        assert_eq!(
+            eval_u("A if cond else B", &st).expr_type(),
+            tp("unresolved[path]")
+        );
+        assert_eq!(
+            eval_u("[A] if cond else [B]", &st).expr_type(),
+            tp("unresolved[list[path]]")
+        );
+    }
+}
+
+#[test]
+fn ifelse_equal_branches_release_the_value_not_kept() {
+    // The branch value that is not kept is released, so once a conditional
+    // with equal branches has its value, it holds no more memory than that
+    // value: the next element of the list peaks where it would after a
+    // plain value.
+    let st = st_unresolved(vec![("cond", "bool")]);
+    let peak = |e: &str| {
+        ParsedExpression::new(e)
+            .and_then(|p| p.evaluate_with_metrics(&[&st]))
+            .unwrap()
+            .peak_memory
+    };
+    assert_eq!(
+        peak("[('x' * 100000) if cond else ('x' * 100000), 'y' * 100000]"),
+        peak("['x' * 100000, 'y' * 100000]")
+    );
+}
+
+#[test]
+fn ifelse_equal_branches_decide_an_enclosing_boolop() {
+    // `U and (false if U else false)` is `false` once the conditional is.
+    let st = st_unresolved(vec![("cond", "bool"), ("F", "bool")]);
+    assert_eq!(
+        eval_u("F and (false if cond else false)", &st),
+        ExprValue::Bool(false)
+    );
+    assert_eq!(
+        eval_u("not (true if cond else true)", &st),
+        ExprValue::Bool(false)
+    );
+}
+
 // ══════════════════════════════════════════════════════════════
 // TestUnknownListLiterals
 // ══════════════════════════════════════════════════════════════
@@ -1477,7 +1631,11 @@ fn boolop_type_error_in_boolop_not_suppressed() {
 fn subscript_unknown_string_as_index_error() {
     // Python: test_unknown_string_index_error — [1, 2][I] where I=unresolved[string] → error
     let st = st_unresolved(vec![("I", "string")]);
-    assert_err_w("[1, 2][I]", &st, &["Index must be an integer"]);
+    assert_err_w(
+        "[1, 2][I]",
+        &st,
+        &["Cannot subscript type list[int] with index of type string"],
+    );
 }
 
 // --- TestUnknownFail: exact type assertions ---
@@ -1696,6 +1854,32 @@ fn round_float_unresolved_ndigits_returns_union() {
     assert_eq!(r.expr_type(), tp("unresolved[float | int]"));
 }
 
+#[test]
+fn round_unresolved_float_literal_ndigits_returns_union() {
+    // Static types come from the signature alone, so a literal ndigits does
+    // not narrow the type: round(float, int) -> float | int.
+    let st = st_unresolved(vec![("X", "float")]);
+    assert_eq!(
+        eval_u("round(X, -1)", &st).expr_type(),
+        tp("unresolved[float | int]")
+    );
+    assert_eq!(
+        eval_u("round(X, 2)", &st).expr_type(),
+        tp("unresolved[float | int]")
+    );
+}
+
+#[test]
+fn round_unresolved_result_accepted_where_int_needed() {
+    // A `float | int` result may be an int, so an int-only parameter accepts
+    // it statically; evaluation then checks the value it gets.
+    let st = st_unresolved(vec![("X", "float")]);
+    assert_eq!(
+        eval_u("range(round(X, -1))", &st).expr_type(),
+        tp("unresolved[list[int]]")
+    );
+}
+
 // === List comprehension filter: unresolved type checking ===
 
 /// Over an unresolved iterable, a filter that can never be a boolean fails
@@ -1803,7 +1987,7 @@ fn join_union_with_empty_list_member_beside_other_list_type() {
 
 #[test]
 fn join_gate2_listcomp_empty_list_beside_unresolved_list() {
-    // Previously gate 2: "List literal contains incompatible types:
+    // Gate 2 must not report "List literal contains incompatible types:
     // list[int], list[nulltype]".
     assert_join_types(
         "[[] if x > 2 else [Task.Param.I] for x in Param.L]",
@@ -1855,7 +2039,7 @@ fn join_gate2_empty_concrete_comprehension_beside_unresolved_list() {
 
 #[test]
 fn join_gate2_listcomp_list_int_beside_list_float() {
-    // Previously gate 2: "list[float], list[int]". At pass 8 the body type
+    // Gate 2 must not report "list[float], list[int]". At pass 8 the body type
     // is a union, so the comprehension is `list[T | nulltype]` (2026-02
     // §1.3.7), its element `list[float] | list[int]` read as the one list
     // type `list[float | int]`.
@@ -1875,7 +2059,7 @@ fn join_gate2_listcomp_list_int_beside_list_float() {
 
 #[test]
 fn join_gate2_listcomp_list_string_beside_list_path() {
-    // Previously gate 2: "list[path], list[string]".
+    // Gate 2 must not report "list[path], list[string]".
     assert_join_types(
         "[[Task.Param.S] if x > 2 else [Task.Param.P] for x in Param.L]",
         "unresolved[list[list[path | string] | nulltype]]",
@@ -1886,7 +2070,7 @@ fn join_gate2_listcomp_list_string_beside_list_path() {
 
 #[test]
 fn join_gate2_listcomp_union_beside_member() {
-    // Previously gate 2: "float | int, int". The values decide whether the
+    // Gate 2 must not report "float | int, int". The values decide whether the
     // run-time list is `list[int]` (here) or `list[float]`, so the hoisted
     // element type is the union of both; at pass 8 the comprehension is
     // also possibly the untyped empty list (§1.3.7).
@@ -2033,9 +2217,9 @@ fn join_optional_elements_drop_null_member() {
 
 #[test]
 fn join_optional_elements_of_incompatible_types_are_rejected() {
-    // Auditor finding B1, probe 1: `int?` beside `string?` previously
-    // joined member-wise to `nulltype` and was accepted, although every
-    // run-time value fails (int/string conflict, or a null element).
+    // Auditor finding B1, probe 1: `int?` beside `string?` must not join
+    // member-wise to `nulltype` and be accepted, because every run-time
+    // value fails (int/string conflict, or a null element).
     let [p8, g2, _] = join_states();
     let expr = "[Task.Param.I if Session.HasPathMappingRules else None, \
                 Task.Param.S if Session.HasPathMappingRules else None]";
@@ -2162,9 +2346,9 @@ fn join_gate2_listcomp_null_body_reports_null_element() {
 #[test]
 fn join_always_null_unresolved_element_reports_null_element() {
     // PR #434 review: an unresolved element whose type contributes nothing
-    // to a list (`unresolved[nulltype]`) used to reach the incompatible-
-    // types formatter with a single type, producing "incompatible types:
-    // , and nulltype". Such an element is null on every run, so every
+    // to a list (`unresolved[nulltype]`) must not reach the incompatible-
+    // types formatter with a single type, which produces "incompatible
+    // types: , and nulltype". Such an element is null on every run, so every
     // stage reports the run-time null error of the construct: a list
     // literal's, or a comprehension's (`make_list`'s).
     let [p8, g2, rt] = join_states();
@@ -2315,9 +2499,9 @@ fn assert_boolop(expr: &str, target: Option<&str>, pass8: &str, gate2: &str, run
 
 #[test]
 fn boolop_gate2_or_floordiv_by_later_zero_operand() {
-    // Previously gate 2: "Division by zero" — `Task.Param.I or Param.Z`
-    // returned `Param.Z`, but an int is never falsy, so run time always
-    // returns `Task.Param.I`.
+    // Gate 2 must not report "Division by zero" by taking `Param.Z` as the
+    // result of `Task.Param.I or Param.Z`: an int is never falsy, so run
+    // time always returns `Task.Param.I`.
     assert_boolop(
         "10 // (Task.Param.I or Param.Z)",
         None,
@@ -2329,8 +2513,8 @@ fn boolop_gate2_or_floordiv_by_later_zero_operand() {
 
 #[test]
 fn boolop_gate2_or_index_by_later_out_of_range_operand() {
-    // Previously gate 2: "Index 3 out of bounds for list of length 3"
-    // (and the string equivalent).
+    // Gate 2 must not report "Index 3 out of bounds for list of length 3"
+    // (or the string equivalent).
     assert_boolop(
         "Param.L[Task.Param.I or Param.N]",
         None,
@@ -2349,7 +2533,7 @@ fn boolop_gate2_or_index_by_later_out_of_range_operand() {
 
 #[test]
 fn boolop_gate2_or_bool_target_not_applied_to_later_operand() {
-    // Previously gate 2: "Cannot convert 'abc' to bool". The result is
+    // Gate 2 must not report "Cannot convert 'abc' to bool". The result is
     // `true` (the flag) or `'abc'`, and the bool target applies to the
     // union.
     let [p8, g2, _] = boolop_states(true);
@@ -2385,8 +2569,8 @@ fn boolop_gate2_or_bool_target_not_applied_to_later_operand() {
 
 #[test]
 fn boolop_gate2_or_int_target_not_applied_to_later_float() {
-    // Previously gate 2: "Cannot coerce float to int: 2.5 is not a whole
-    // number". Run time always returns `Task.Param.F` (0.0).
+    // Gate 2 must not report "Cannot coerce float to int: 2.5 is not a
+    // whole number". Run time always returns `Task.Param.F` (0.0).
     assert_boolop(
         "Task.Param.F or Param.F",
         Some("int"),
@@ -2398,7 +2582,7 @@ fn boolop_gate2_or_int_target_not_applied_to_later_float() {
 
 #[test]
 fn boolop_pass8_and_returns_union_of_operand_types() {
-    // Previously typed `unresolved[bool]` and rejected at pass 8 with
+    // Must not be typed `unresolved[bool]` and rejected at pass 8 with
     // "upper() is not available for bool". Run time with the flag true
     // returns `Param.S`.
     let [p8, g2, rt] = boolop_states(true);
@@ -2420,8 +2604,8 @@ fn boolop_pass8_and_returns_union_of_operand_types() {
 
 #[test]
 fn boolop_unresolved_last_operand_keeps_its_type() {
-    // Previously `unresolved[bool]`: the last operand is returned
-    // whatever its value.
+    // Not `unresolved[bool]`: the last operand is returned whatever its
+    // value.
     assert_boolop(
         "Param.N and Task.Param.I",
         None,
@@ -2536,8 +2720,8 @@ fn boolop_stops_after_unresolved_operand_that_always_decides() {
 #[test]
 fn boolop_error_method_on_operand_that_always_decides() {
     // `Task.Param.I` always decides `or`, so the result is an int at run
-    // time and `upper()` fails. (Previously typed `unresolved[string]` at
-    // pass 8 and gate 2 and accepted.)
+    // time and `upper()` fails. (Pass 8 and gate 2 must not type it
+    // `unresolved[string]` and accept it.)
     let expr = "(Task.Param.I or Param.S).upper()";
     for st in boolop_states(true) {
         assert_err_w(
@@ -2585,10 +2769,9 @@ fn boolop_error_no_union_member_matches_operator() {
 fn boolop_nested_cond_and_value_or_fallback_idiom() {
     // `cond and A or B`: the inner `and` returns the flag only as
     // `false`, which passes the outer `or` on, so `bool` is never a
-    // possible result. (Before nested outcomes were kept, the inner
-    // `and` merged to `unresolved[bool | int]` and the outer `or` kept
-    // the `bool`, so the subscript was rejected with "Index must be an
-    // integer".)
+    // possible result. (If the inner `and` merged to
+    // `unresolved[bool | int]` and the outer `or` kept the `bool`, the
+    // subscript would be rejected with "Index must be an integer".)
     assert_boolop(
         "Session.HasPathMappingRules and 1 or 0",
         None,
@@ -2604,7 +2787,7 @@ fn boolop_nested_cond_and_value_or_fallback_idiom() {
         [ExprValue::Int(2), ExprValue::Int(1)],
     );
     let float = |f: f64| ExprValue::Float(value::Float64::new(f).unwrap());
-    // Previously "Cannot use '*' operator with bool | float and int".
+    // Must not report "Cannot use '*' operator with bool | float and int".
     assert_boolop(
         "(Session.HasPathMappingRules and Param.F or 1.0) * 2",
         None,

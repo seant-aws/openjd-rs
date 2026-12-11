@@ -4,6 +4,98 @@ All notable changes to this crate are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.18.1](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-expr-v0.18.0...openjd-expr-v0.18.1) - 2026-12-02
+
+### Bug fixes
+
+- List Job.parameters in definition order, and refuse PATH parameter values that are not paths ([#639](https://github.com/OpenJobDescription/openjd-rs/pull/639)) ([#639](https://github.com/OpenJobDescription/openjd-rs/pull/639))
+
+- Bound regex cache and charge to memory budget ([#368](https://github.com/OpenJobDescription/openjd-rs/pull/368)) ([#368](https://github.com/OpenJobDescription/openjd-rs/pull/368))
+
+- Check a subscript's receiver by its type, so validation refuses what a run refuses ([#626](https://github.com/OpenJobDescription/openjd-rs/pull/626)) ([#626](https://github.com/OpenJobDescription/openjd-rs/pull/626))
+
+
+## [0.18.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-expr-v0.17.0...openjd-expr-v0.18.0) - 2026-12-01
+
+### Bug fixes
+
+- Leave literal paths unresolved in host-context checks ([#611](https://github.com/OpenJobDescription/openjd-rs/pull/611)) ([#611](https://github.com/OpenJobDescription/openjd-rs/pull/611))
+
+- [**breaking**] Bound ExprType nesting depth with fallible constructors ([#578](https://github.com/OpenJobDescription/openjd-rs/pull/578)) ([#578](https://github.com/OpenJobDescription/openjd-rs/pull/578))
+
+- Add a path(list[nulltype]) overload for an empty list of parts ([#576](https://github.com/OpenJobDescription/openjd-rs/pull/576)) ([#576](https://github.com/OpenJobDescription/openjd-rs/pull/576))
+
+- [**breaking**] Reject control characters in a re_sub replacement and surrogate escapes ([#570](https://github.com/OpenJobDescription/openjd-rs/pull/570)) ([#570](https://github.com/OpenJobDescription/openjd-rs/pull/570))
+
+
+### Documentation
+
+- Add quality criterion Q10, comments and specs describe the current code ([#577](https://github.com/OpenJobDescription/openjd-rs/pull/577)) ([#577](https://github.com/OpenJobDescription/openjd-rs/pull/577))
+
+- Correct the \N{name} notes on CPython versions ([#574](https://github.com/OpenJobDescription/openjd-rs/pull/574)) ([#574](https://github.com/OpenJobDescription/openjd-rs/pull/574))
+
+
+### Performance
+
+- Parse the built-in function library once and drop needless copies in validation ([#621](https://github.com/OpenJobDescription/openjd-rs/pull/621)) ([#621](https://github.com/OpenJobDescription/openjd-rs/pull/621))
+
+
+### Testing
+
+- Check repr_sh by the words a POSIX shell reads back ([#571](https://github.com/OpenJobDescription/openjd-rs/pull/571)) ([#571](https://github.com/OpenJobDescription/openjd-rs/pull/571))
+
+
+## [0.17.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-expr-v0.16.0...openjd-expr-v0.17.0) - 2026-11-19
+
+### Bug fixes
+
+- [**breaking**] Round(x, ndigits) returns int for ndigits <= 0 and rounds exactly ([#567](https://github.com/OpenJobDescription/openjd-rs/pull/567)) ([#567](https://github.com/OpenJobDescription/openjd-rs/pull/567))
+
+
+## [0.16.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-expr-v0.15.0...openjd-expr-v0.16.0) - 2026-11-17
+
+### Miscellaneous
+
+- [**breaking**] Bump the ruff crates together to 0.0.22 and update dependencies ([#556](https://github.com/OpenJobDescription/openjd-rs/pull/556)) ([#556](https://github.com/OpenJobDescription/openjd-rs/pull/556))
+
+
+## [0.15.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-expr-v0.14.0...openjd-expr-v0.15.0) - 2026-11-14
+
+### Bug fixes
+
+- Parse expressions over 200 bytes on wasm32, with a 512-byte cap there ([#535](https://github.com/OpenJobDescription/openjd-rs/pull/535)) ([#535](https://github.com/OpenJobDescription/openjd-rs/pull/535))
+
+- [**breaking**] Write a FLOAT given as a number the way Python's repr writes it ([#539](https://github.com/OpenJobDescription/openjd-rs/pull/539)) ([#539](https://github.com/OpenJobDescription/openjd-rs/pull/539))
+
+- Choose keyword placeholders that no parsed name can equal ([#534](https://github.com/OpenJobDescription/openjd-rs/pull/534)) ([#534](https://github.com/OpenJobDescription/openjd-rs/pull/534))
+
+- [**breaking**] Parse with Astral's ruff_python_parser to bound parse time ([#489](https://github.com/OpenJobDescription/openjd-rs/pull/489)) ([#531](https://github.com/OpenJobDescription/openjd-rs/pull/531)) ([#531](https://github.com/OpenJobDescription/openjd-rs/pull/531))
+
+- Ignore white space around numeric strings everywhere they are parsed ([#530](https://github.com/OpenJobDescription/openjd-rs/pull/530)) ([#530](https://github.com/OpenJobDescription/openjd-rs/pull/530))
+
+
+## [0.14.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-expr-v0.13.0...openjd-expr-v0.14.0) - 2026-11-09
+
+### Bug fixes
+
+- [**breaking**] Keep task, chunk, and value counts 64-bit on wasm32 ([#482](https://github.com/OpenJobDescription/openjd-rs/pull/482)) ([#482](https://github.com/OpenJobDescription/openjd-rs/pull/482))
+
+- [**breaking**] Bugs found by the fuzz harness ([#515](https://github.com/OpenJobDescription/openjd-rs/pull/515)) ([#515](https://github.com/OpenJobDescription/openjd-rs/pull/515))
+
+- [**breaking**] Join onto an empty path gives the other operand ([#516](https://github.com/OpenJobDescription/openjd-rs/pull/516)) ([#516](https://github.com/OpenJobDescription/openjd-rs/pull/516))
+
+- No doubled separator after a path mapping destination; map every LIST[PATH] value ([#483](https://github.com/OpenJobDescription/openjd-rs/pull/483)) ([#483](https://github.com/OpenJobDescription/openjd-rs/pull/483))
+
+- Build CHUNK[INT] chunks without listing values or overflowing ([#473](https://github.com/OpenJobDescription/openjd-rs/pull/473)) ([#473](https://github.com/OpenJobDescription/openjd-rs/pull/473))
+
+- [**breaking**] Cap range expression runs at 50,000 in every constructor ([#470](https://github.com/OpenJobDescription/openjd-rs/pull/470)) ([#470](https://github.com/OpenJobDescription/openjd-rs/pull/470))
+
+
+### Features
+
+- [**breaking**] Apply path mapping rules with a trie ([#472](https://github.com/OpenJobDescription/openjd-rs/pull/472)) ([#472](https://github.com/OpenJobDescription/openjd-rs/pull/472))
+
+
 ## [0.13.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-expr-v0.12.0...openjd-expr-v0.13.0) - 2026-10-28
 
 ### Bug fixes

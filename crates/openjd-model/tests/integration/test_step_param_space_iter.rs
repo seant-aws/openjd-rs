@@ -900,17 +900,17 @@ fn test_product_getitem() {
         let got = iter.get(i).unwrap();
         assert_eq!(
             iter_val_str(&got, "Param1"),
-            task_val_str(&collected, i, "Param1"),
+            task_val_str(&collected, i as usize, "Param1"),
             "Mismatch at index {i} for Param1"
         );
         assert_eq!(
             iter_val_str(&got, "Param2"),
-            task_val_str(&collected, i, "Param2"),
+            task_val_str(&collected, i as usize, "Param2"),
             "Mismatch at index {i} for Param2"
         );
         assert_eq!(
             iter_val_str(&got, "Param3"),
-            task_val_str(&collected, i, "Param3"),
+            task_val_str(&collected, i as usize, "Param3"),
             "Mismatch at index {i} for Param3"
         );
     }
@@ -948,7 +948,7 @@ fn test_associate_getitem() {
         ("3", "c", "-3"),
         ("4", "d", "-4"),
     ];
-    for (i, (p1, p2, p3)) in expected.iter().enumerate() {
+    for (i, (p1, p2, p3)) in (0u64..).zip(expected.iter()) {
         let set = iter.get(i).unwrap();
         assert_eq!(iter_val_str(&set, "Param1"), *p1, "index {i} Param1");
         assert_eq!(iter_val_str(&set, "Param2"), *p2, "index {i} Param2");
@@ -1010,7 +1010,7 @@ fn test_nested_expr_getitem() {
         for name in &["Param1", "Param2", "Param3", "Param4"] {
             assert_eq!(
                 iter_val_str(&got, name),
-                task_val_str(&tasks, i, name),
+                task_val_str(&tasks, i as usize, name),
                 "get({i}) mismatch for {name}"
             );
         }
@@ -1217,7 +1217,7 @@ fn test_reset_non_sequential_iterator() {
 #[test]
 fn test_reset_sequential_iterator_contiguous_chunks() {
     // CHUNK[INT] with rangeConstraint=CONTIGUOUS forces the sequential
-    // path (`needs_sequential = adaptive || has_contiguous_chunks`).
+    // path (`needs_sequential = adaptive || contiguous`).
     // `reset()` here delegates to the inner `node_iter.reset()`. No
     // adaptive chunking — `targetRuntimeSeconds` is omitted — so the
     // chunk size is fixed at `defaultTaskCount = 10` and a re-walk
@@ -1487,6 +1487,42 @@ fn test_contains_rejects_invalid_nested_values() {
     assert_eq!(
         err,
         "Parameter 'Param1' value '3' is not in the parameter space range."
+    );
+}
+
+#[test]
+fn directly_constructed_space_with_i64_min_chunk_range_expr_rejected() {
+    // A range expression can hold i64::MIN, which is beyond the CHUNK[INT]
+    // bound; the iterator constructor rejects it in a space that bypassed
+    // create_job.
+    use indexmap::IndexMap;
+    use openjd_model::job;
+    use openjd_model::template::RangeConstraint;
+
+    let mut defs = IndexMap::new();
+    defs.insert(
+        "Frame".to_string(),
+        job::TaskParameter::ChunkInt {
+            range: job::TaskParamRange::RangeExpr("-9223372036854775808,0".parse().unwrap()),
+            chunks: job::ResolvedChunks {
+                default_task_count: 2,
+                target_runtime_seconds: None,
+                range_constraint: RangeConstraint::Noncontiguous,
+            },
+        },
+    );
+    let space = job::StepParameterSpace {
+        task_parameter_definitions: defs,
+        combination: None,
+    };
+    let err = match StepParameterSpaceIterator::new(&space) {
+        Err(e) => e,
+        Ok(_) => panic!("expected an i64::MIN chunk value to be rejected"),
+    };
+    assert_eq!(
+        err.to_string(),
+        "Validation error: Task parameter 'Frame': value -9223372036854775808 \
+         exceeds the CHUNK[INT] range value bound (magnitude must be below 2^62)"
     );
 }
 

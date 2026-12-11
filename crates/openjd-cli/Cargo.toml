@@ -1,12 +1,11 @@
 [package]
 name = "openjd-cli"
-version = "0.5.0"
+version = "0.8.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 description = "Open Job Description CLI — validate, summarize, and run job templates"
 keywords = ["openjd", "openjobdescription", "cli", "job-template", "render-farm"]
@@ -20,9 +19,9 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-openjd-expr = { path = "../openjd-expr", version = "0.13.0" }
-openjd-model = { path = "../openjd-model", version = "0.14.0" }
-openjd-sessions = { path = "../openjd-sessions", version = "0.8.2" }
+openjd-expr = { path = "../openjd-expr", version = "0.18.1" }
+openjd-model = { path = "../openjd-model", version = "0.18.0" }
+openjd-sessions = { path = "../openjd-sessions", version = "0.12.1" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -30,13 +29,13 @@ serde-saphyr = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tokio-util = "0.7"
 log = { version = "0.4", features = ["kv", "kv_std"] }
-chrono = "0.4"
+jiff = "1"
 
 [dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Console",
 ] }

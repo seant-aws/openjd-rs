@@ -4,6 +4,58 @@ All notable changes to this crate are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.6.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-snapshots-v0.5.2...openjd-snapshots-v0.6.0) - 2026-12-02
+
+### Bug fixes
+
+- [**breaking**] Read and write pre-1970 mtimes as negative i64 ([#642](https://github.com/OpenJobDescription/openjd-rs/pull/642)) ([#642](https://github.com/OpenJobDescription/openjd-rs/pull/642))
+
+
+## [0.5.2](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-snapshots-v0.5.1...openjd-snapshots-v0.5.2) - 2026-12-01
+
+### Miscellaneous
+
+- Update Cargo.lock dependencies
+
+
+## [0.5.1](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-snapshots-v0.5.0...openjd-snapshots-v0.5.1) - 2026-11-19
+
+### Documentation
+
+- Limit public-api.md to the interface ([#559](https://github.com/OpenJobDescription/openjd-rs/pull/559)) ([#559](https://github.com/OpenJobDescription/openjd-rs/pull/559))
+
+
+## [0.5.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-snapshots-v0.4.1...openjd-snapshots-v0.5.0) - 2026-11-17
+
+### Features
+
+- Stream v2023 manifest entries to a callback ([#554](https://github.com/OpenJobDescription/openjd-rs/pull/554)) ([#554](https://github.com/OpenJobDescription/openjd-rs/pull/554))
+
+
+### Miscellaneous
+
+- [**breaking**] Bump the ruff crates together to 0.0.22 and update dependencies ([#556](https://github.com/OpenJobDescription/openjd-rs/pull/556)) ([#556](https://github.com/OpenJobDescription/openjd-rs/pull/556))
+
+
+### Performance
+
+- Decode manifests in one typed parse, without a serde_json::Value tree ([#551](https://github.com/OpenJobDescription/openjd-rs/pull/551)) ([#551](https://github.com/OpenJobDescription/openjd-rs/pull/551))
+
+
+## [0.4.1](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-snapshots-v0.4.0...openjd-snapshots-v0.4.1) - 2026-11-14
+
+### Miscellaneous
+
+- Update Cargo.toml dependencies
+
+
+## [0.4.0](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-snapshots-v0.3.2...openjd-snapshots-v0.4.0) - 2026-11-09
+
+### Bug fixes
+
+- [**breaking**] Bugs found by the fuzz harness ([#515](https://github.com/OpenJobDescription/openjd-rs/pull/515)) ([#515](https://github.com/OpenJobDescription/openjd-rs/pull/515))
+
+
 ## [0.3.2](https://github.com/OpenJobDescription/openjd-rs/compare/openjd-snapshots-v0.3.1...openjd-snapshots-v0.3.2) - 2026-10-28
 
 ### Bug fixes

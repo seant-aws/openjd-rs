@@ -1111,18 +1111,27 @@ fn parse_and_create(template_json: &str, params: &[(&str, &str)]) -> job::Job {
 }
 
 fn parse_and_create_err(template_json: &str, params: &[(&str, &str)]) -> String {
+    let input = params
+        .iter()
+        .map(|(k, v)| (k.to_string(), openjd_expr::ExprValue::String(v.to_string())))
+        .collect();
+    create_job_err_from_values(template_json, &input)
+}
+
+/// Like `parse_and_create_err`, with the job parameter values given as
+/// `ExprValue`s, as an API caller passes them.
+fn create_job_err_from_values(
+    template_json: &str,
+    input: &std::collections::HashMap<String, openjd_expr::ExprValue>,
+) -> String {
     let td = TestDirs::new();
     let v: serde_json::Value = serde_saphyr::from_str(template_json).unwrap();
     let supported = ["EXPR", "FEATURE_BUNDLE_1", "TASK_CHUNKING"];
     let supported_refs: Vec<&str> = supported.to_vec();
     let jt = decode_job_template(v, Some(&supported_refs), &CallerLimits::default()).unwrap();
-    let input: std::collections::HashMap<String, openjd_expr::ExprValue> = params
-        .iter()
-        .map(|(k, v)| (k.to_string(), openjd_expr::ExprValue::String(v.to_string())))
-        .collect();
     let processed = match preprocess_job_parameters(
         &jt,
-        &input,
+        input,
         &[],
         &openjd_model::PathParameterOptions {
             job_template_dir: td.cwd(),
@@ -1195,6 +1204,36 @@ fn test_create_job_host_requirements_resolved() {
     assert_eq!(amt.name, "amount.worker.vcpu");
     assert_eq!(amt.min, Some(4.0));
     assert_eq!(amt.max, Some(16.0));
+}
+
+/// An amount whose resolved `min` equals its `max` is valid (§3.3.1: `min`
+/// must not exceed `max`).
+#[test]
+fn test_create_job_host_requirements_min_equal_to_max() {
+    let job = parse_and_create(
+        r#"{
+        "specificationVersion": "jobtemplate-2023-09",
+        "extensions": ["EXPR", "FEATURE_BUNDLE_1"],
+        "name": "Test",
+        "parameterDefinitions": [{"name": "Cpu", "type": "INT"}],
+        "steps": [{
+            "name": "S",
+            "hostRequirements": {
+                "amounts": [{"name": "amount.worker.vcpu", "min": "{{Param.Cpu}}", "max": "{{Param.Cpu}}"}]
+            },
+            "script": {"actions": {"onRun": {"command": "run"}}}
+        }]
+    }"#,
+        &[("Cpu", "4")],
+    );
+    let amt = &job.steps[0]
+        .host_requirements
+        .as_ref()
+        .unwrap()
+        .amounts
+        .as_ref()
+        .unwrap()[0];
+    assert_eq!((amt.min, amt.max), (Some(4.0), Some(4.0)));
 }
 
 #[test]
@@ -1577,6 +1616,109 @@ fn test_create_job_float_range_list_null_drops_and_list_flattens() {
     assert_eq!(
         serde_json::to_string(&ps.task_parameter_definitions["Frame"]).unwrap(),
         r#"{"float":{"range":["1.0e2"]}}"#
+    );
+}
+
+/// Expression Language §1.3.4: a float copied unchanged keeps its spelling, so
+/// a whole-field range expression keeps each float member's spelling, as the
+/// same value does as a range list element (§1.3.12). The members of a
+/// `list[int]` are converted to float and computed floats have no spelling, as
+/// in a list item.
+#[test]
+fn test_create_job_float_range_expression_keeps_spelling() {
+    let renderings = |range_json: &str, params: &[(&str, &str)]| {
+        frame_float_renderings(&parse_and_create(
+            &expr_range_list_template("FLOAT", range_json),
+            params,
+        ))
+    };
+    let floats = [("Floats", r#"[" 1.00 ", "2.50"]"#)];
+    assert_eq!(
+        renderings(r#""{{ Param.Floats }}""#, &floats),
+        ["1.00", "2.50"]
+    );
+    assert_eq!(
+        renderings(r#""{{ Param.Floats }}""#, &floats),
+        renderings(r#"["{{ Param.Floats }}"]"#, &floats),
+        "the whole-field and list-element forms agree"
+    );
+    // The members of a `list[int]` are converted to float, in both forms.
+    for range_json in [r#""{{ Param.Ints }}""#, r#""{{ range(3, 5) }}""#] {
+        assert_eq!(renderings(range_json, &[]), ["3.0", "4.0"], "{range_json}");
+    }
+    assert_eq!(
+        renderings(r#""{{ Param.Ints }}""#, &[]),
+        renderings(r#"["{{ Param.Ints }}"]"#, &[])
+    );
+    let job = parse_and_create(
+        &expr_range_list_template(
+            "FLOAT",
+            r#""{{ [Param.Ratio, Param.Floats[1], 1.50, 1e3, 2.5, Param.Value, Param.Ratio * 2] }}""#,
+        ),
+        &[("Ratio", " 2.50 "), ("Floats", r#"[1, "07.250"]"#)],
+    );
+    // `Param.Value` is an int in a list with floats, so the list is a
+    // `list[float]` and its member a float with no spelling.
+    assert_eq!(
+        frame_float_renderings(&job),
+        ["2.50", "7.250", "1.50", "1e3", "2.5", "10.0", "5.0"]
+    );
+    // A spelling equal to what `format_float` gives is not stored, as for a
+    // range list element.
+    let ps = job.steps[0].parameter_space.as_ref().unwrap();
+    assert_eq!(
+        serde_json::to_string(&ps.task_parameter_definitions["Frame"]).unwrap(),
+        r#"{"float":{"range":["2.50","7.250","1.50","1e3",2.5,10.0,5.0]}}"#
+    );
+}
+
+/// A whole-field range expression keeps a float member's spelling up to
+/// `max_task_param_string_len` characters, and only its value past that, as a
+/// range list element does.
+#[test]
+fn test_create_job_float_range_expression_spelling_length_cap() {
+    let at_cap = format!("1.{}", "0".repeat(1022));
+    let over_cap = format!("1.{}", "0".repeat(1023));
+    let job = parse_and_create(
+        &expr_range_list_template("FLOAT", r#""{{ Param.Floats }}""#),
+        &[("Floats", &format!(r#"["{at_cap}", "{over_cap}"]"#))],
+    );
+    let ps = job.steps[0].parameter_space.as_ref().unwrap();
+    assert_eq!(
+        serde_json::to_string(&ps.task_parameter_definitions["Frame"]).unwrap(),
+        format!(r#"{{"float":{{"range":["{at_cap}",1.0]}}}}"#)
+    );
+}
+
+/// An API caller can pass a float whose spelling is not a number. A
+/// whole-field range expression rejects it as a range list element does, and
+/// the error names the member's index in the evaluated list.
+#[test]
+fn test_create_job_float_range_expression_rejects_a_spelling_that_is_not_a_number() {
+    use openjd_expr::{value::Float64, ExprValue};
+    let bad = || Float64::with_str(2.5, "abc".into()).unwrap();
+    let ok = || Float64::new(1.5).unwrap();
+    let input = std::collections::HashMap::from([
+        (
+            "Floats".to_string(),
+            ExprValue::ListFloat(vec![ok(), bad()]),
+        ),
+        ("Ratio".to_string(), ExprValue::Float(bad())),
+    ]);
+    let err = |range_json: &str| {
+        create_job_err_from_values(&expr_range_list_template("FLOAT", range_json), &input)
+    };
+    assert_eq!(
+        err(r#""{{ Param.Floats }}""#),
+        "Expression error: Task parameter 'Frame' range expression element 1: value 'abc' is not a number"
+    );
+    assert_eq!(
+        err(r#""{{ [1.0, Param.Ratio] }}""#),
+        "Expression error: Task parameter 'Frame' range expression element 1: value 'abc' is not a number"
+    );
+    assert_eq!(
+        err(r#"["{{ Param.Floats }}"]"#),
+        "Expression error: Task parameter 'Frame' range[0]: value 'abc' is not a number"
     );
 }
 
@@ -2913,8 +3055,8 @@ fn chunks_of(job: &job::Job) -> &job::ResolvedChunks {
     }
 }
 
-/// `defaultTaskCount` has a minimum of 1. The old code clamped with `.max(1)`,
-/// so a resolved `0` silently became a 1-task chunk.
+/// `defaultTaskCount` has a minimum of 1, so a resolved `0` must be rejected,
+/// not clamped with `.max(1)` into a 1-task chunk.
 #[test]
 fn test_resolved_chunk_default_task_count_zero_rejected() {
     let msg = parse_and_create_err(
@@ -3727,6 +3869,490 @@ fn test_preprocess_range_expr_invalid_stays_string() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("not a valid range"), "got: {err}");
+}
+
+/// The extensions of a document whose RANGE_EXPR Job Parameter's length
+/// is not checked (§2.10).
+const EXPR_ONLY: &[&str] = &["EXPR"];
+/// The extensions of a document whose RANGE_EXPR Job Parameter's length
+/// is checked as written and in canonical form (§2.10).
+const WITH_ENV_PARAMS: &[&str] = &["ENV_PARAMS", "EXPR"];
+
+/// A Job Template listing `exts` with the one parameter definition `def`.
+fn range_expr_job_template(exts: &[&str], def: &str) -> openjd_model::template::JobTemplate {
+    let v = yaml_val(&format!(
+        r#"{{
+        "specificationVersion": "jobtemplate-2023-09",
+        "extensions": {exts:?},
+        "name": "test",
+        "parameterDefinitions": [{def}],
+        "steps": [{{"name": "step", "script": {{"actions": {{"onRun": {{"command": "do thing"}}}}}}}}]
+    }}"#
+    ));
+    decode_job_template(
+        v,
+        Some(WITH_ENV_PARAMS),
+        &crate::env_params_common::limits(),
+    )
+    .unwrap()
+}
+
+/// An Environment Template listing `exts` with the one parameter
+/// definition `def`.
+fn range_expr_env_template(
+    exts: &[&str],
+    def: &str,
+) -> openjd_model::template::EnvironmentTemplate {
+    let v = yaml_val(&format!(
+        r#"{{
+        "specificationVersion": "environment-2023-09",
+        "extensions": {exts:?},
+        "parameterDefinitions": [{def}],
+        "environment": {{"name": "env", "script": {{"actions": {{"onEnter": {{"command": "bar"}}}}}}}}
+    }}"#
+    ));
+    decode_environment_template(
+        v,
+        Some(WITH_ENV_PARAMS),
+        &crate::env_params_common::limits(),
+    )
+    .unwrap()
+}
+
+/// The path options the RANGE_EXPR length tests preprocess with.
+fn range_expr_path_options(td: &TestDirs) -> openjd_model::PathParameterOptions<'_> {
+    openjd_model::PathParameterOptions {
+        job_template_dir: td.cwd(),
+        current_working_dir: td.cwd(),
+        allow_template_dir_walk_up: false,
+        path_format: PathFormat::host(),
+        allow_uri_path_values: true,
+    }
+}
+
+/// Preprocess one RANGE_EXPR Job Parameter `Foo` declared by a Job
+/// Template listing `exts` with definition `def`, and by the Environment
+/// Templates `envs`, submitting `submitted` when given, else taking the
+/// `default`. Returns the value `Foo` is given.
+fn preprocess_range_expr_with(
+    exts: &[&str],
+    def: &str,
+    envs: &[openjd_model::template::EnvironmentTemplate],
+    submitted: Option<openjd_expr::ExprValue>,
+) -> Result<openjd_expr::ExprValue, String> {
+    let td = TestDirs::new();
+    let jt = range_expr_job_template(exts, def);
+    let mut input = JobParameterInputValues::new();
+    if let Some(v) = submitted {
+        input.insert("Foo".into(), v);
+    }
+    preprocess_job_parameters(&jt, &input, envs, &range_expr_path_options(&td))
+        .map(|r| r["Foo"].value.clone())
+        .map_err(|e| e.to_string())
+}
+
+/// The value submitted for `Foo` in a RANGE_EXPR length row.
+enum Submit {
+    /// Nothing: `Foo` takes its `default`.
+    Nothing,
+    /// A string.
+    Str(&'static str),
+    /// A range_expr, parsed from this text.
+    Range(&'static str),
+    /// An integer.
+    Int(i64),
+    /// A float with this spelling.
+    Float(&'static str),
+}
+
+/// What preprocessing `Foo` must give in a RANGE_EXPR length row.
+enum Outcome {
+    /// A value.
+    Accepted,
+    /// A range_expr whose text is this.
+    Stored(&'static str),
+    /// The error `Validation error: <this>`.
+    ErrorMessage(&'static str),
+    /// This whole error.
+    Error(&'static str),
+}
+
+/// §2.10 and §1.2.1: a RANGE_EXPR Job Parameter's value meets the
+/// minLength and maxLength of the definitions whose document lists
+/// ENV_PARAMS, as written and in canonical form, with the tightest such
+/// bound when several documents declare it. A definition in a document
+/// without ENV_PARAMS constrains no length. A
+/// submitted range_expr has only its canonical form. Each row is the Job
+/// Template's extensions and definition, the Environment Template's, if
+/// any, the value submitted, and the outcome.
+#[test]
+fn range_expr_job_parameter_length() {
+    const MAX3: &str = r#"{"name": "Foo", "type": "RANGE_EXPR", "maxLength": 3}"#;
+    const MIN3: &str = r#"{"name": "Foo", "type": "RANGE_EXPR", "minLength": 3}"#;
+    const MIN4: &str = r#"{"name": "Foo", "type": "RANGE_EXPR", "minLength": 4}"#;
+    const MIN5: &str = r#"{"name": "Foo", "type": "RANGE_EXPR", "minLength": 5}"#;
+    const MIN4_DEFAULT: &str =
+        r#"{"name": "Foo", "type": "RANGE_EXPR", "minLength": 4, "default": "1-3:2"}"#;
+    const PLAIN: &str = r#"{"name": "Foo", "type": "RANGE_EXPR"}"#;
+    const PLAIN_DEFAULT: &str = r#"{"name": "Foo", "type": "RANGE_EXPR", "default": "1-3:2"}"#;
+    const MIN2: &str = r#"{"name": "Foo", "type": "RANGE_EXPR", "minLength": 2}"#;
+    const MAX12: &str = r#"{"name": "Foo", "type": "RANGE_EXPR", "maxLength": 12}"#;
+    const MAX20: &str = r#"{"name": "Foo", "type": "RANGE_EXPR", "maxLength": 20}"#;
+    const TOO_LONG: &str = "Parameter 'Foo': value '1,2,3' length 5 exceeds maximum 3";
+    const CANONICAL_SHORT: &str =
+        "Parameter 'Foo': canonical form '1,3' length 3 is less than minimum 4";
+    type Env = Option<(&'static [&'static str], &'static str)>;
+    use Outcome::*;
+    use Submit::*;
+    type Row = (&'static [&'static str], &'static str, Env, Submit, Outcome);
+    let rows: [(&str, Row); 32] = [
+        // Without ENV_PARAMS, no length is checked.
+        (
+            "no ENV_PARAMS: 1,2,3 is accepted under maxLength 3 and stored as 1-3",
+            (EXPR_ONLY, MAX3, None, Str("1,2,3"), Stored("1-3")),
+        ),
+        (
+            "no ENV_PARAMS: 1-3:2 is accepted under minLength 4 and stored as 1,3",
+            (EXPR_ONLY, MIN4, None, Str("1-3:2"), Stored("1,3")),
+        ),
+        (
+            "no ENV_PARAMS: an integer 12345 is accepted under maxLength 3",
+            (EXPR_ONLY, MAX3, None, Int(12345), Stored("12345")),
+        ),
+        (
+            "no ENV_PARAMS: a submitted range_expr 1-1000 is accepted under maxLength 3",
+            (EXPR_ONLY, MAX3, None, Range("1-1000"), Stored("1-1000")),
+        ),
+        (
+            "no ENV_PARAMS: a default 1-3:2 is accepted under minLength 4",
+            (EXPR_ONLY, MIN4_DEFAULT, None, Nothing, Stored("1,3")),
+        ),
+        (
+            "no ENV_PARAMS: an invalid string is invalid, whatever its length",
+            (
+                EXPR_ONLY,
+                MAX3,
+                None,
+                Str("abcdef"),
+                ErrorMessage(
+                    "Parameter 'Foo': Value 'abcdef' is not a valid range expression: Expected \
+                     integer in 'abcdef'",
+                ),
+            ),
+        ),
+        // With ENV_PARAMS, a submitted string must satisfy minLength and
+        // maxLength both as written and in canonical form.
+        (
+            "as written: 1,2,3 is too long, although its canonical form 1-3 fits",
+            (WITH_ENV_PARAMS, MAX3, None, Str("1,2,3"), ErrorMessage(TOO_LONG)),
+        ),
+        (
+            "as written: 1-3 fits and is stored as its range_expr",
+            (WITH_ENV_PARAMS, MAX3, None, Str("1-3"), Stored("1-3")),
+        ),
+        // An integer is written as its decimal string, as it is coerced.
+        (
+            "as written: an integer 12345 is '12345', over maxLength 3",
+            (
+                WITH_ENV_PARAMS,
+                MAX3,
+                None,
+                Int(12345),
+                ErrorMessage("Parameter 'Foo': value '12345' length 5 exceeds maximum 3"),
+            ),
+        ),
+        (
+            "as written: an integer 5 is '5', under minLength 3",
+            (
+                WITH_ENV_PARAMS,
+                MIN3,
+                None,
+                Int(5),
+                ErrorMessage("Parameter 'Foo': value '5' length 1 is less than minimum 3"),
+            ),
+        ),
+        (
+            "as written: an integer 123 fits maxLength 3",
+            (WITH_ENV_PARAMS, MAX3, None, Int(123), Stored("123")),
+        ),
+        // A float is written in its spelling, as it is coerced.
+        (
+            "as written: a float spelled 12345 is over maxLength 3",
+            (
+                WITH_ENV_PARAMS,
+                MAX3,
+                None,
+                Float("12345"),
+                ErrorMessage("Parameter 'Foo': value '12345' length 5 exceeds maximum 3"),
+            ),
+        ),
+        (
+            "as written: a float spelled 5 is under minLength 3",
+            (
+                WITH_ENV_PARAMS,
+                MIN3,
+                None,
+                Float("5"),
+                ErrorMessage("Parameter 'Foo': value '5' length 1 is less than minimum 3"),
+            ),
+        ),
+        (
+            "as written: minLength is inclusive",
+            (WITH_ENV_PARAMS, MIN3, None, Str("1-3"), Accepted),
+        ),
+        (
+            // A submitted range_expr has no spelling but its canonical
+            // form, so that is checked.
+            "canonical: a submitted range_expr 1,2,3 is 1-3, which fits",
+            (WITH_ENV_PARAMS, MAX3, None, Range("1,2,3"), Accepted),
+        ),
+        (
+            "canonical: a submitted range_expr 1-1000 is too long",
+            (
+                WITH_ENV_PARAMS,
+                MAX3,
+                None,
+                Range("1-1000"),
+                ErrorMessage("Parameter 'Foo': canonical form '1-1000' length 6 exceeds maximum 3"),
+            ),
+        ),
+        (
+            "canonical: 1-3:2 fits minLength 4 as written, its canonical form 1,3 does not",
+            (WITH_ENV_PARAMS, MIN4, None, Str("1-3:2"), ErrorMessage(CANONICAL_SHORT)),
+        ),
+        (
+            "canonical: a submitted range_expr 1-3:2 is 1,3, below minLength 4",
+            (WITH_ENV_PARAMS, MIN4, None, Range("1-3:2"), ErrorMessage(CANONICAL_SHORT)),
+        ),
+        // §1.2.1: a RANGE_EXPR `default` that an Environment Template
+        // supplies, constrained by the Job Template's maxLength or
+        // minLength, is checked when the Job is created, when the Job
+        // Template lists ENV_PARAMS.
+        (
+            "merged default: 1,2,3 is too long as written for an ENV_PARAMS maxLength 3",
+            (
+                WITH_ENV_PARAMS,
+                MAX3,
+                Some((EXPR_ONLY, r#"{"name": "Foo", "type": "RANGE_EXPR", "default": "1,2,3"}"#)),
+                Nothing,
+                ErrorMessage(TOO_LONG),
+            ),
+        ),
+        (
+            "merged default: 1,2,3 is accepted for an EXPR-only maxLength 3",
+            (
+                EXPR_ONLY,
+                MAX3,
+                Some((EXPR_ONLY, r#"{"name": "Foo", "type": "RANGE_EXPR", "default": "1,2,3"}"#)),
+                Nothing,
+                Stored("1-3"),
+            ),
+        ),
+        (
+            // Satisfiability uses every definition's lengths, whatever its
+            // document lists, so an EXPR-only maxLength 3 and an EXPR-only
+            // minLength 5 still conflict.
+            "merged: EXPR-only minLength 5 and maxLength 3 have no valid length",
+            (
+                EXPR_ONLY,
+                MAX3,
+                Some((EXPR_ONLY, MIN5)),
+                Str("1-3"),
+                Error(
+                    "Validation error: Parameter 'Foo': merged RANGE_EXPR constraints have no \
+                     valid length (minLength 5 > maxLength 3)",
+                ),
+            ),
+        ),
+        (
+            "merged default: 1-3 fits an ENV_PARAMS maxLength 3",
+            (
+                WITH_ENV_PARAMS,
+                MAX3,
+                Some((EXPR_ONLY, r#"{"name": "Foo", "type": "RANGE_EXPR", "default": "1-3"}"#)),
+                Nothing,
+                Accepted,
+            ),
+        ),
+        // Each definition's minLength and maxLength keep the rule of the
+        // document that contains it (conformance ENV_PARAMS JB-155,
+        // JB-156), so a merged value is checked, as written and in
+        // canonical form, against the definitions whose document lists
+        // ENV_PARAMS only. "1-3:2" is 5 characters, and its canonical form
+        // "1,3" is 3.
+        (
+            "each document: the Job Template's ENV_PARAMS minLength, the Environment's default",
+            (
+                WITH_ENV_PARAMS,
+                MIN4,
+                Some((EXPR_ONLY, PLAIN_DEFAULT)),
+                Nothing,
+                ErrorMessage(CANONICAL_SHORT),
+            ),
+        ),
+        (
+            "each document: the Environment's ENV_PARAMS minLength, the Job Template's default",
+            (
+                EXPR_ONLY,
+                PLAIN_DEFAULT,
+                Some((WITH_ENV_PARAMS, MIN4)),
+                Nothing,
+                ErrorMessage(CANONICAL_SHORT),
+            ),
+        ),
+        (
+            "each document: the Environment's ENV_PARAMS minLength, a submitted value",
+            (
+                EXPR_ONLY,
+                PLAIN,
+                Some((WITH_ENV_PARAMS, MIN4)),
+                Str("1-3:2"),
+                ErrorMessage(CANONICAL_SHORT),
+            ),
+        ),
+        (
+            // The constraint is declared only in an EXPR-only document, so
+            // it is not checked, although the other document, which
+            // supplies the `default`, lists ENV_PARAMS.
+            "each document: an EXPR-only Job Template's minLength",
+            (EXPR_ONLY, MIN4, Some((WITH_ENV_PARAMS, PLAIN_DEFAULT)), Nothing, Accepted),
+        ),
+        (
+            "each document: an EXPR-only Environment's minLength",
+            (WITH_ENV_PARAMS, PLAIN, Some((EXPR_ONLY, MIN4_DEFAULT)), Nothing, Accepted),
+        ),
+        (
+            "each document: an EXPR-only Environment's maxLength, a submitted value",
+            (WITH_ENV_PARAMS, PLAIN, Some((EXPR_ONLY, MAX3)), Str("1,2,3"), Stored("1-3")),
+        ),
+        // Merging tightens constraints, so across the definitions whose
+        // document lists ENV_PARAMS the canonical form is bounded by the
+        // largest minLength and the smallest maxLength, whichever document
+        // declares it. "1-3:2" (5 characters) meets minLength 2 and 4 as
+        // written; its canonical form "1,3" (3) meets 2 but not 4.
+        // "14,12,16-18" (11 characters) meets maxLength 12 and 20 as
+        // written; its canonical form "12-16:2,17,18" (13) meets 20 but
+        // not 12.
+        (
+            "tightest: minLength 4 in the Environment",
+            (
+                WITH_ENV_PARAMS,
+                MIN2,
+                Some((WITH_ENV_PARAMS, MIN4)),
+                Str("1-3:2"),
+                Error("Validation error: Parameter 'Foo': canonical form '1,3' length 3 is less than minimum 4"),
+            ),
+        ),
+        (
+            "tightest: minLength 4 in the Job Template",
+            (
+                WITH_ENV_PARAMS,
+                MIN4,
+                Some((WITH_ENV_PARAMS, MIN2)),
+                Str("1-3:2"),
+                Error("Validation error: Parameter 'Foo': canonical form '1,3' length 3 is less than minimum 4"),
+            ),
+        ),
+        (
+            "tightest: maxLength 12 in the Environment",
+            (
+                WITH_ENV_PARAMS,
+                MAX20,
+                Some((WITH_ENV_PARAMS, MAX12)),
+                Str("14,12,16-18"),
+                Error("Validation error: Parameter 'Foo': canonical form '12-16:2,17,18' length 13 exceeds maximum 12"),
+            ),
+        ),
+        (
+            "tightest: maxLength 12 in the Job Template",
+            (
+                WITH_ENV_PARAMS,
+                MAX12,
+                Some((WITH_ENV_PARAMS, MAX20)),
+                Str("14,12,16-18"),
+                Error("Validation error: Parameter 'Foo': canonical form '12-16:2,17,18' length 13 exceeds maximum 12"),
+            ),
+        ),
+    ];
+    crate::env_params_common::table(&rows, |(job_exts, job_def, env, submit, outcome)| {
+        let envs: Vec<_> = env
+            .iter()
+            .map(|(exts, def)| range_expr_env_template(exts, def))
+            .collect();
+        let submitted = match submit {
+            Nothing => None,
+            Str(v) => Some(openjd_expr::ExprValue::String((*v).into())),
+            Int(v) => Some(openjd_expr::ExprValue::Int(*v)),
+            Float(v) => Some(openjd_expr::ExprValue::Float(
+                openjd_expr::value::Float64::with_str(v.parse().unwrap(), (*v).into()).unwrap(),
+            )),
+            Range(v) => Some(openjd_expr::ExprValue::RangeExpr(
+                v.parse::<openjd_expr::RangeExpr>().unwrap(),
+            )),
+        };
+        let result = preprocess_range_expr_with(job_exts, job_def, &envs, submitted);
+        match outcome {
+            Accepted => assert!(result.is_ok(), "got: {result:?}"),
+            Stored(text) => {
+                let v = result.unwrap();
+                assert!(
+                    matches!(&v, openjd_expr::ExprValue::RangeExpr(r) if r.to_string() == *text),
+                    "got: {v:?}"
+                );
+            }
+            ErrorMessage(text) => {
+                let err = result.unwrap_err();
+                assert_eq!(err, format!("Validation error: {text}"));
+            }
+            Error(whole) => assert_eq!(result.unwrap_err(), *whole),
+        }
+    });
+}
+
+#[test]
+fn test_create_job_range_expr_length_without_env_params_ignores_canonical_form() {
+    // `create_job` re-checks the Job Template's own parameters against the
+    // value `preprocess_job_parameters` returns, a range_expr. Without
+    // ENV_PARAMS that re-check must not apply minLength to its canonical
+    // form: "1,3", the canonical form of "1-3:2", is shorter than minLength
+    // 4 (§2.10).
+    let td = TestDirs::new();
+    let jt = range_expr_job_template(
+        EXPR_ONLY,
+        r#"{"name": "Foo", "type": "RANGE_EXPR", "minLength": 4}"#,
+    );
+    let mut input = JobParameterInputValues::new();
+    input.insert("Foo".into(), openjd_expr::ExprValue::String("1-3:2".into()));
+    let processed =
+        preprocess_job_parameters(&jt, &input, &[], &range_expr_path_options(&td)).unwrap();
+    create_job(&jt, &processed, &jt.default_validation_context()).unwrap();
+}
+
+#[test]
+fn test_create_job_range_expr_length_with_env_params_checks_canonical_form() {
+    // `create_job` re-checks a range_expr value through
+    // `MergedParameterDefinition::check_constraints`. With ENV_PARAMS its
+    // canonical form must satisfy maxLength (§2.10), whatever produced the
+    // value: here one built by hand, which `preprocess_job_parameters`
+    // never saw.
+    let jt = range_expr_job_template(
+        WITH_ENV_PARAMS,
+        r#"{"name": "Foo", "type": "RANGE_EXPR", "maxLength": 2}"#,
+    );
+    let processed: openjd_model::types::JobParameterValues = [(
+        "Foo".to_string(),
+        JobParameterValue {
+            param_type: JobParameterType::RangeExpr,
+            value: openjd_expr::ExprValue::RangeExpr("1-3".parse().unwrap()),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let err = create_job(&jt, &processed, &jt.default_validation_context()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: Parameter 'Foo': canonical form '1-3' length 3 exceeds maximum 2"
+    );
 }
 
 fn expr_env_template(params: &str) -> serde_json::Value {
@@ -5930,7 +6556,7 @@ fn create_job_rejects_list_list_int_outer_too_long() {
                     openjd_expr::ExprValue::ListInt(vec![2]),
                     openjd_expr::ExprValue::ListInt(vec![3]),
                 ],
-                openjd_expr::ExprType::list(openjd_expr::ExprType::INT),
+                openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap(),
                 0,
             ),
         },
@@ -5959,7 +6585,7 @@ fn create_job_rejects_list_list_int_inner_too_long() {
             param_type: openjd_model::JobParameterType::ListListInt,
             value: openjd_expr::ExprValue::ListList(
                 vec![openjd_expr::ExprValue::ListInt(vec![1, 2, 3, 4, 5])],
-                openjd_expr::ExprType::list(openjd_expr::ExprType::INT),
+                openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap(),
                 0,
             ),
         },
@@ -5988,7 +6614,7 @@ fn create_job_rejects_list_list_int_inner_item_below_min() {
             param_type: openjd_model::JobParameterType::ListListInt,
             value: openjd_expr::ExprValue::ListList(
                 vec![openjd_expr::ExprValue::ListInt(vec![-1])],
-                openjd_expr::ExprType::list(openjd_expr::ExprType::INT),
+                openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap(),
                 0,
             ),
         },
@@ -6020,7 +6646,7 @@ fn create_job_accepts_list_list_int_within_constraints() {
                     openjd_expr::ExprValue::ListInt(vec![1, 2, 3]),
                     openjd_expr::ExprValue::ListInt(vec![50, 100]),
                 ],
-                openjd_expr::ExprType::list(openjd_expr::ExprType::INT),
+                openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap(),
                 0,
             ),
         },
@@ -6271,13 +6897,14 @@ fn chunk_int_list_value_beyond_range_bound_rejected() {
 
 #[test]
 fn chunk_int_range_expr_value_beyond_range_bound_rejected() {
-    // A range expression accepts nearly all of i64, so the CHUNK[INT]
-    // bound applies to a range-expression range too, at either end. The
+    // A range expression accepts every i64, so the CHUNK[INT] bound
+    // applies to a range-expression range too, at either end. The
     // range comes from a job parameter, so job creation (not template
     // validation, which checks literal ranges) is what rejects it.
     for (range, value) in [
         ("1-3,4611686018427387904", "4611686018427387904"),
         ("-4611686018427387904,1-3", "-4611686018427387904"),
+        ("-9223372036854775808,0", "-9223372036854775808"),
     ] {
         let template = r#"{
             "specificationVersion": "jobtemplate-2023-09",
@@ -6396,11 +7023,22 @@ fn chunk_int_values_just_inside_range_bound_accepted() {
     }
 }
 
+/// The values of the one INT task parameter `Frame` of the job that
+/// `template` (with `range` in place of `@RANGE@`) and `params` create.
+fn int_task_param_values(template: &str, range: &str, params: &[(&str, &str)]) -> Vec<String> {
+    let job = parse_and_create(&template.replace("@RANGE@", range), params);
+    let ps = job.steps[0].parameter_space.as_ref().unwrap();
+    openjd_model::StepParameterSpaceIterator::new(ps)
+        .unwrap()
+        .map(|set| set["Frame"].value.to_display_string())
+        .collect()
+}
+
 #[test]
 fn int_range_expr_reaches_the_i64_edges() {
-    // A plain INT range expression accepts every i64 except i64::MIN.
-    let job = parse_and_create(
-        r#"{
+    // A plain INT range accepts every i64, i64::MIN included, in each of
+    // its forms (Template Schemas §3.4.1.1, §3.4.1.1.1).
+    let template = r#"{
         "specificationVersion": "jobtemplate-2023-09",
         "name": "Test",
         "steps": [{
@@ -6409,20 +7047,74 @@ fn int_range_expr_reaches_the_i64_edges() {
                 "taskParameterDefinitions": [{
                     "name": "Frame",
                     "type": "INT",
-                    "range": "-9223372036854775807,9223372036854775807"
+                    "range": @RANGE@
                 }]
             },
             "script": {"actions": {"onRun": {"command": "echo"}}}
         }]
-    }"#,
-        &[],
+    }"#;
+    let min = "-9223372036854775808";
+    for range in [
+        r#""-9223372036854775808""#,
+        r#"[-9223372036854775808]"#,
+        r#"["-9223372036854775808"]"#,
+    ] {
+        assert_eq!(
+            int_task_param_values(template, range, &[]),
+            [min],
+            "{range}"
+        );
+    }
+    assert_eq!(
+        int_task_param_values(
+            template,
+            r#""-9223372036854775808,9223372036854775807""#,
+            &[]
+        ),
+        [min, "9223372036854775807"]
     );
-    let ps = job.steps[0].parameter_space.as_ref().unwrap();
-    let values: Vec<String> = openjd_model::StepParameterSpaceIterator::new(ps)
-        .unwrap()
-        .map(|set| set["Frame"].value.to_display_string())
-        .collect();
-    assert_eq!(values, vec!["-9223372036854775807", "9223372036854775807"]);
+    assert_eq!(
+        int_task_param_values(
+            template,
+            r#""-9223372036854775806--9223372036854775808:-1""#,
+            &[]
+        ),
+        [min, "-9223372036854775807", "-9223372036854775806"]
+    );
+}
+
+#[test]
+fn range_expr_job_parameter_holds_i64_min() {
+    // A RANGE_EXPR job parameter, from its default and from a submitted
+    // value, feeds an INT task parameter.
+    let template = r#"{
+        "specificationVersion": "jobtemplate-2023-09",
+        "extensions": ["EXPR"],
+        "name": "Test",
+        "parameterDefinitions": [
+            {"name": "Frames", "type": "RANGE_EXPR", "default": "-9223372036854775808"}
+        ],
+        "steps": [{
+            "name": "S",
+            "parameterSpace": {
+                "taskParameterDefinitions": [{
+                    "name": "Frame",
+                    "type": "INT",
+                    "range": @RANGE@
+                }]
+            },
+            "script": {"actions": {"onRun": {"command": "echo"}}}
+        }]
+    }"#;
+    let range = r#""{{Param.Frames}}""#;
+    assert_eq!(
+        int_task_param_values(template, range, &[]),
+        ["-9223372036854775808"]
+    );
+    assert_eq!(
+        int_task_param_values(template, range, &[("Frames", "-9223372036854775808,0")]),
+        ["-9223372036854775808", "0"]
+    );
 }
 
 #[test]
@@ -6618,7 +7310,7 @@ fn test_supplied_list_bool_value_still_rejects_a_non_boolean_element() {
 
 #[test]
 fn test_supplied_list_int_and_list_float_values_coerce_their_elements() {
-    // The fix is type-driven rather than bool-specific, so the other element types get the
+    // Element coercion is type-driven rather than bool-specific, so the other element types get the
     // same treatment: LIST[INT] accepts int strings because scalar INT does.
     let result = preprocess_supplied(
         r#"{"name": "Ints", "type": "LIST[INT]"},
@@ -7434,15 +8126,15 @@ fn round_trip_options<'a>(td: &'a TestDirs) -> openjd_model::PathParameterOption
 
 #[test]
 fn preprocess_accepts_its_own_empty_list_path_output() {
-    // A LIST[PATH] is a ListString at every length. An empty default used to come out a
-    // ListPath, which the second pass then refused with "Cannot coerce list to LIST[PATH]".
+    // A LIST[PATH] is a ListString at every length. An empty default must not come out a
+    // ListPath, which the second pass refuses with "Cannot coerce list to LIST[PATH]".
     let td = TestDirs::new();
     let (jt, filled) = preprocess_defaults(
         r#"{"name": "Empty", "type": "LIST[PATH]", "default": []}"#,
         &td,
     );
-    // The variant on the way out, so a fix that only taught the second pass to accept a
-    // ListPath would fail here rather than pass.
+    // Check the variant on the way out, so an empty default that comes out a ListPath fails
+    // here even if the second pass accepts it.
     assert!(
         matches!(
             &filled["Empty"].value,
@@ -7554,8 +8246,8 @@ fn preprocess_accepts_its_own_output_for_every_list_type() {
 
 #[test]
 fn a_list_path_value_is_still_refused_for_a_list_string_parameter() {
-    // Guard against widening the fix: a PATH-typed value must not satisfy a
-    // STRING-typed parameter, since session-time path mapping treats them differently.
+    // A PATH-typed value must not satisfy a STRING-typed parameter, since
+    // session-time path mapping treats them differently.
     let td = TestDirs::new();
     let jt = decode_job_template(
         minimal_expr_job_template(r#"{"name": "Strings", "type": "LIST[STRING]"}"#),
@@ -7584,7 +8276,7 @@ fn a_list_path_value_is_still_refused_for_a_list_string_parameter() {
 fn a_submitted_list_path_value_is_refused_at_any_length() {
     // A stored LIST[PATH] is a ListString, because a job parameter holds a path as a
     // string until there is a host context to interpret it in. ListPath carries a
-    // PathFormat, so it is refused at both lengths, not just the one the fix touched.
+    // PathFormat, so it is refused at both lengths, empty and non-empty.
     //
     // Through make_list rather than the variant directly: ListPath's third field is a
     // cached heap size make_list computes, so a hand-built 0 is a shape the crate never
@@ -7754,8 +8446,8 @@ fn path_round_trip(template_json: &str, name: &str, td: &TestDirs) -> (String, S
 #[test]
 fn path_default_whose_joined_value_exceeds_max_length_is_refused_on_the_first_pass() {
     // The issue's repro. "out" is 3 characters, so decode accepts it; the joined path is
-    // longer than 8, so the first pass refuses it. Before #421 the first pass skipped the
-    // check and the second pass refused the joined path it was handed.
+    // longer than 8, so the first pass must refuse it, not skip the check and leave the
+    // second pass to refuse the joined path it is handed.
     let td = TestDirs::new();
     let joined = joined_default(&td, "out");
     let err = first_pass_error(
@@ -8166,6 +8858,121 @@ fn path_submitted_relative_value_normalized() {
     );
 }
 
+/// Submitted relative values for a working directory of `.`, and the lexically
+/// normalized result each must have (as `posixpath.normpath` / `ntpath.normpath` give
+/// it): a `..` with no component left to cancel is kept, and an empty result is `.`.
+fn dot_cwd_cases(fmt: PathFormat) -> Vec<(&'static str, &'static str)> {
+    match fmt {
+        PathFormat::Windows => vec![
+            (".", "."),
+            (r"sub\..", "."),
+            (r"..\x", r"..\x"),
+            (r"a\..\..\x", r"..\x"),
+            ("a/../../x", r"..\x"),
+            (r"..\..", r"..\.."),
+        ],
+        _ => vec![
+            (".", "."),
+            ("sub/..", "."),
+            ("../x", "../x"),
+            ("a/../../x", "../x"),
+            ("./../x", "../x"),
+            ("../..", "../.."),
+            ("../a/../b", "../b"),
+        ],
+    }
+}
+
+fn dot_cwd_options(fmt: PathFormat, walk_up: bool) -> openjd_model::PathParameterOptions<'static> {
+    openjd_model::PathParameterOptions {
+        job_template_dir: if fmt == PathFormat::Windows {
+            r"C:\a\job1"
+        } else {
+            "/a/job1"
+        },
+        current_working_dir: ".",
+        path_format: fmt,
+        allow_template_dir_walk_up: walk_up,
+        allow_uri_path_values: false,
+    }
+}
+
+#[test]
+fn path_submitted_value_with_dot_cwd_keeps_unmatched_dotdot() {
+    let jt = decode_job_template(
+        minimal_job_template(r#"{"name": "P", "type": "PATH"}"#),
+        None,
+        &CallerLimits::default(),
+    )
+    .unwrap();
+    for fmt in [PathFormat::Posix, PathFormat::Windows] {
+        for walk_up in [true, false] {
+            for (value, expected) in dot_cwd_cases(fmt) {
+                let mut input = JobParameterInputValues::new();
+                input.insert("P".into(), openjd_expr::ExprValue::String(value.into()));
+                let params =
+                    preprocess_job_parameters(&jt, &input, &[], &dot_cwd_options(fmt, walk_up))
+                        .unwrap_or_else(|e| panic!("{fmt:?} {value:?}: {e}"));
+                assert_eq!(
+                    params["P"].value.to_display_string(),
+                    expected,
+                    "{fmt:?} walk_up={walk_up} value={value:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn list_path_submitted_elements_with_dot_cwd_keep_unmatched_dotdot() {
+    for fmt in [PathFormat::Posix, PathFormat::Windows] {
+        let cases = dot_cwd_cases(fmt);
+        let values: Vec<&str> = cases.iter().map(|(v, _)| *v).collect();
+        let expected: Vec<&str> = cases.iter().map(|(_, e)| *e).collect();
+        let mut input = JobParameterInputValues::new();
+        input.insert(
+            "Paths".into(),
+            openjd_expr::ExprValue::String(serde_json::to_string(&values).unwrap()),
+        );
+        let params = preprocess_expr_params(
+            r#"{"name": "Paths", "type": "LIST[PATH]"}"#,
+            &input,
+            &dot_cwd_options(fmt, true),
+        )
+        .unwrap_or_else(|e| panic!("{fmt:?}: {e}"));
+        assert_eq!(
+            list_path_strings(&params["Paths"].value),
+            expected,
+            "{fmt:?}"
+        );
+    }
+}
+
+#[test]
+fn path_submitted_value_with_relative_cwd_cancels_cwd_components_first() {
+    // A `..` cancels the working directory's own components; only a `..` left over
+    // after those is kept.
+    let options = openjd_model::PathParameterOptions {
+        job_template_dir: "/a/job1",
+        current_working_dir: "rel/dir",
+        path_format: PathFormat::Posix,
+        allow_template_dir_walk_up: true,
+        allow_uri_path_values: false,
+    };
+    for (value, expected) in [
+        ("..", "rel"),
+        ("../..", "."),
+        ("../../../x", "../x"),
+        ("x/../../../..", ".."),
+    ] {
+        let mut input = JobParameterInputValues::new();
+        input.insert("P".into(), openjd_expr::ExprValue::String(value.into()));
+        let params = preprocess_expr_params(r#"{"name": "P", "type": "PATH"}"#, &input, &options)
+            .unwrap_or_else(|e| panic!("{value:?}: {e}"));
+        assert_eq!(params["P"].value.to_display_string(), expected, "{value:?}");
+    }
+}
+
 #[test]
 fn list_path_item_allowed_values_checked_after_join() {
     // The template is valid (the literal default is in allowedValues), but the joined
@@ -8319,4 +9126,824 @@ fn list_path_default_interior_walk_up_rejected_after_valid_elements() {
         err.to_string(),
         "Validation error: The default value of LIST[PATH] parameter Paths at item[2] references a path outside of the template directory. Walking up from the template directory is not permitted."
     );
+}
+
+// ══════════════════════════════════════════════════════════════
+// White space around numeric strings (Template Schemas §7.5)
+// ══════════════════════════════════════════════════════════════
+//
+// `<intstring>`, `<posintstring>`, `<floatstring>` and the amount float
+// strings may have white space around the number, which is ignored: in a
+// template, in what a format string resolves to, and in a string value given
+// for an INT or FLOAT job parameter. With EXPR, string-to-number coercion
+// ignores it too (Expression Language §1.2.3). White space is the Unicode
+// `White_Space` property.
+
+/// Numbers padded with each kind of white space these tests use: ASCII space,
+/// tab and newline, and the non-ASCII U+00A0 and U+3000.
+const PADDED_SEVENS: &[&str] = &[" 7 ", "\t7\n", "\u{a0}7\u{3000}"];
+
+/// `s` as a JSON string literal, for building a template.
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap()
+}
+
+fn preprocess_numeric(
+    template_json: &str,
+    values: &[(&str, &str)],
+) -> Result<openjd_model::JobParameterValues, openjd_model::ModelError> {
+    let values: Vec<(&str, openjd_expr::ExprValue)> = values
+        .iter()
+        .map(|(k, v)| (*k, openjd_expr::ExprValue::String(v.to_string())))
+        .collect();
+    preprocess_values(template_json, &values)
+}
+
+/// [`preprocess_numeric`] with typed input values, as an API caller (such as
+/// the Python bindings) passes them.
+fn preprocess_values(
+    template_json: &str,
+    values: &[(&str, openjd_expr::ExprValue)],
+) -> Result<openjd_model::JobParameterValues, openjd_model::ModelError> {
+    let td = TestDirs::new();
+    let v: serde_json::Value = serde_saphyr::from_str(template_json).unwrap();
+    let jt = decode_job_template(v, Some(&["EXPR"]), &CallerLimits::default()).unwrap();
+    let input: std::collections::HashMap<String, openjd_expr::ExprValue> = values
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    preprocess_job_parameters(
+        &jt,
+        &input,
+        &[],
+        &openjd_model::PathParameterOptions {
+            job_template_dir: td.cwd(),
+            current_working_dir: td.cwd(),
+            allow_template_dir_walk_up: true,
+            path_format: PathFormat::host(),
+            allow_uri_path_values: true,
+        },
+    )
+}
+
+fn numeric_params_template(extensions: &str) -> String {
+    format!(
+        r#"{{
+        "specificationVersion": "jobtemplate-2023-09",
+        {extensions}
+        "name": "Test",
+        "parameterDefinitions": [
+            {{"name": "I", "type": "INT", "minValue": 1, "maxValue": 9}},
+            {{"name": "F", "type": "FLOAT", "minValue": 0.5, "maxValue": 9.5}}
+        ],
+        "steps": [{{"name": "S", "script": {{"actions": {{"onRun": {{"command": "echo"}}}}}}}}]
+    }}"#
+    )
+}
+
+#[test]
+fn submitted_numeric_parameter_values_ignore_white_space() {
+    for extensions in ["", r#""extensions": ["EXPR"],"#] {
+        let template = numeric_params_template(extensions);
+        for &seven in PADDED_SEVENS {
+            let float = seven.replace('7', "2.50");
+            let values = preprocess_numeric(&template, &[("I", seven), ("F", &float)])
+                .unwrap_or_else(|e| panic!("{extensions} {seven:?}: {e}"));
+            assert!(
+                matches!(values["I"].value, openjd_expr::ExprValue::Int(7)),
+                "{extensions} {seven:?}: {:?}",
+                values["I"].value
+            );
+            // A FLOAT keeps the text it was given, without the white space.
+            assert_eq!(values["F"].value.to_display_string(), "2.50", "{seven:?}");
+            // The values reach a job.
+            let v: serde_json::Value = serde_saphyr::from_str(&template).unwrap();
+            let jt = decode_job_template(v, Some(&["EXPR"]), &CallerLimits::default()).unwrap();
+            create_job(&jt, &values, &jt.default_validation_context()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn submitted_numeric_parameter_values_check_constraints_after_trimming() {
+    let template = numeric_params_template("");
+    let err = preprocess_numeric(&template, &[("I", " 10 "), ("F", " 2.5 ")]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: Parameter 'I': value 10 exceeds maximum 9"
+    );
+    let err = preprocess_numeric(&template, &[("I", " 7 "), ("F", "\t0.25\n")]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: Parameter 'F': value 0.25 is less than minimum 0.5"
+    );
+}
+
+#[test]
+fn submitted_numeric_parameter_values_reject_other_text() {
+    // Only white space around the number is ignored. White space inside it, a
+    // value of only white space, and U+200B, U+001C and U+001F (not
+    // `White_Space`, though Python's `str.isspace` counts the last two) are
+    // errors, and the message quotes the value as given.
+    let template = numeric_params_template("");
+    for value in ["1 0", " ", "\u{200b}7", "\u{1c}7", "7\u{1f}", " 7x\t"] {
+        let err = preprocess_numeric(&template, &[("I", value), ("F", "2.5")]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Validation error: Parameter 'I': Value '{value}' is not a valid integer or integer string."
+            )
+        );
+        let err = preprocess_numeric(&template, &[("I", "7"), ("F", value)]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Validation error: Parameter 'F': Value '{value}' is not a valid float.")
+        );
+    }
+}
+
+#[test]
+fn template_int_and_float_parameter_strings_ignore_white_space() {
+    // A default, minValue, maxValue or allowedValues entry written as a
+    // string, in the template.
+    for &seven in PADDED_SEVENS {
+        let float = json_str(&seven.replace('7', "2.5"));
+        let seven = json_str(seven);
+        let template = format!(
+            r#"{{
+            "specificationVersion": "jobtemplate-2023-09",
+            "name": "Test",
+            "parameterDefinitions": [
+                {{"name": "I", "type": "INT", "default": {seven}, "minValue": {seven}, "allowedValues": [{seven}, "8"]}},
+                {{"name": "F", "type": "FLOAT", "default": {float}, "maxValue": {float}, "allowedValues": [{float}]}}
+            ],
+            "steps": [{{"name": "S", "script": {{"actions": {{"onRun": {{"command": "echo"}}}}}}}}]
+        }}"#
+        );
+        let values =
+            preprocess_numeric(&template, &[]).unwrap_or_else(|e| panic!("{seven:?}: {e}"));
+        assert!(matches!(values["I"].value, openjd_expr::ExprValue::Int(7)));
+        assert_eq!(values["F"].value.to_display_string(), "2.5");
+    }
+}
+
+#[test]
+fn whole_field_numeric_range_list_element_ignores_white_space() {
+    // With EXPR a whole-field element coerces to the element type (Expression
+    // Language §1.3.12), ignoring white space around the number, so it gives
+    // the value the element resolves to without EXPR.
+    for &seven in PADDED_SEVENS {
+        let with_padded = |template: String| {
+            template.replacen(
+                r#"{"name": "Text", "type": "STRING", "default": "abc"},"#,
+                &format!(
+                    r#"{{"name": "Text", "type": "STRING", "default": "abc"}},
+                    {{"name": "Padded", "type": "STRING", "default": {}}},
+                    {{"name": "PaddedFloat", "type": "STRING", "default": {}}},"#,
+                    json_str(seven),
+                    json_str(&seven.replace('7', "2.50"))
+                ),
+                1,
+            )
+        };
+        for param_type in ["INT", "CHUNK[INT]"] {
+            for template in [
+                expr_range_list_template(param_type, r#"[1, "{{ Param.Padded }}"]"#),
+                int_range_list_template(param_type, r#"[1, "{{Param.Padded}}"]"#),
+            ] {
+                let job = parse_and_create(&with_padded(template), &[]);
+                assert_eq!(frame_int_list(&job), vec![1, 7], "{param_type} {seven:?}");
+            }
+        }
+        for template in [
+            expr_range_list_template(
+                "FLOAT",
+                r#"[0.5, "{{ Param.Padded }}", "{{ Param.PaddedFloat }}"]"#,
+            ),
+            int_range_list_template(
+                "FLOAT",
+                r#"[0.5, "{{Param.Padded}}", "{{Param.PaddedFloat}}"]"#,
+            ),
+        ] {
+            let job = parse_and_create(&with_padded(template), &[]);
+            assert_eq!(
+                frame_float_renderings(&job),
+                ["0.5", "7", "2.50"],
+                "{seven:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_field_range_list_element_rejects_non_white_space() {
+    // U+200B is not `White_Space`, so the element does not coerce.
+    let template = expr_range_list_template("INT", r#"[1, "{{ Param.Text }}"]"#);
+    let err = parse_and_create_err(&template, &[("Text", "\u{200b}7")]);
+    assert_eq!(
+        err,
+        "Expression error: Task parameter 'Frame' range[1]: Cannot coerce string to int | list[int] | nulltype\n  Param.Text\n  ~~~~~~^~~~"
+    );
+}
+
+fn chunks_template(extensions: &str, default_task_count: &str, target_runtime: &str) -> String {
+    format!(
+        r#"{{
+        "specificationVersion": "jobtemplate-2023-09",
+        "extensions": [{extensions}],
+        "name": "Test",
+        "parameterDefinitions": [
+            {{"name": "Count", "type": "STRING"}},
+            {{"name": "Runtime", "type": "STRING"}}
+        ],
+        "steps": [{{
+            "name": "S",
+            "parameterSpace": {{"taskParameterDefinitions": [{{
+                "name": "F", "type": "CHUNK[INT]", "range": "1-4",
+                "chunks": {{"defaultTaskCount": "{default_task_count}", "targetRuntimeSeconds": "{target_runtime}", "rangeConstraint": "CONTIGUOUS"}}
+            }}]}},
+            "script": {{"actions": {{"onRun": {{"command": "echo"}}}}}}
+        }}]
+    }}"#
+    )
+}
+
+fn resolved_chunks_of(job: &job::Job) -> job::ResolvedChunks {
+    let ps = job.steps[0].parameter_space.as_ref().unwrap();
+    match &ps.task_parameter_definitions["F"] {
+        job::TaskParameter::ChunkInt { chunks, .. } => chunks.clone(),
+        other => panic!("expected CHUNK[INT], got {other:?}"),
+    }
+}
+
+#[test]
+fn chunks_format_strings_ignore_white_space() {
+    // Whole-field (`int` and `int?` targets) and multi-segment forms, with
+    // and without EXPR.
+    for extensions in [r#""TASK_CHUNKING""#, r#""EXPR", "TASK_CHUNKING""#] {
+        for (count, runtime) in [
+            ("{{Param.Count}}", "{{Param.Runtime}}"),
+            ("{{Param.Count}} ", " {{Param.Runtime}}"),
+        ] {
+            for &seven in PADDED_SEVENS {
+                let template = chunks_template(extensions, count, runtime);
+                let sixty = seven.replace('7', "60");
+                let job = parse_and_create(
+                    &template,
+                    &[("Count", &seven.replace('7', "2")), ("Runtime", &sixty)],
+                );
+                let chunks = resolved_chunks_of(&job);
+                assert_eq!(
+                    chunks.default_task_count, 2,
+                    "{extensions} {count} {seven:?}"
+                );
+                assert_eq!(
+                    chunks.target_runtime_seconds,
+                    Some(60),
+                    "{extensions} {count} {seven:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn amount_format_strings_ignore_white_space() {
+    // Whole-field (the `float?` coercion) and multi-segment (the string
+    // parse) forms, with the white space on one side or both.
+    for extensions in [r#""FEATURE_BUNDLE_1""#, r#""EXPR", "FEATURE_BUNDLE_1""#] {
+        let mut cases: Vec<(&str, &str, String, String)> = PADDED_SEVENS
+            .iter()
+            .map(|&seven| {
+                (
+                    "{{Param.Min}}",
+                    "{{Param.Max}}",
+                    seven.to_string(),
+                    seven.replace('7', "7.5"),
+                )
+            })
+            .collect();
+        cases.push(("{{Param.Min}}", "{{Param.Max}}", "7 ".into(), " 7.5".into()));
+        cases.push((
+            " {{Param.Min}}",
+            "{{Param.Max}}\t",
+            "7".into(),
+            "7.5".into(),
+        ));
+        cases.push((
+            "{{Param.Min}} ",
+            "\u{a0}{{Param.Max}}",
+            "7".into(),
+            "7.5".into(),
+        ));
+        for (min_field, max_field, min, max) in &cases {
+            let template = format!(
+                r#"{{
+                "specificationVersion": "jobtemplate-2023-09",
+                "extensions": [{extensions}],
+                "name": "Test",
+                "parameterDefinitions": [{{"name": "Min", "type": "STRING"}}, {{"name": "Max", "type": "STRING"}}],
+                "steps": [{{
+                    "name": "S",
+                    "hostRequirements": {{"amounts": [{{"name": "amount.worker.vcpu", "min": {}, "max": {}}}]}},
+                    "script": {{"actions": {{"onRun": {{"command": "echo"}}}}}}
+                }}]
+            }}"#,
+                json_str(min_field),
+                json_str(max_field)
+            );
+            let job = parse_and_create(&template, &[("Min", min), ("Max", max)]);
+            let amounts = job.steps[0]
+                .host_requirements
+                .as_ref()
+                .unwrap()
+                .amounts
+                .as_ref()
+                .unwrap();
+            let case = format!("{extensions} {min_field:?}={min:?} {max_field:?}={max:?}");
+            assert_eq!(amounts[0].min, Some(7.0), "{case}");
+            assert_eq!(amounts[0].max, Some(7.5), "{case}");
+        }
+    }
+}
+
+#[test]
+fn action_timeout_format_string_ignores_white_space() {
+    // Job creation checks a template-scope timeout with the parameters bound.
+    for extensions in [r#""FEATURE_BUNDLE_1""#, r#""EXPR", "FEATURE_BUNDLE_1""#] {
+        for &seven in PADDED_SEVENS {
+            let template = format!(
+                r#"{{
+                "specificationVersion": "jobtemplate-2023-09",
+                "extensions": [{extensions}],
+                "name": "Test",
+                "parameterDefinitions": [{{"name": "T", "type": "STRING"}}],
+                "steps": [{{"name": "S", "script": {{"actions": {{"onRun": {{
+                    "command": "echo", "timeout": "{{{{Param.T}}}}",
+                    "cancelation": {{"mode": "NOTIFY_THEN_TERMINATE", "notifyPeriodInSeconds": "{{{{Param.T}}}}"}}
+                }}}}}}}}]
+            }}"#
+            );
+            parse_and_create(&template, &[("T", seven)]);
+        }
+    }
+}
+
+#[test]
+fn list_parameter_string_elements_ignore_white_space() {
+    // A string element of a LIST[INT], LIST[FLOAT] or LIST[LIST[INT]] value
+    // is coerced like a scalar INT or FLOAT value, so white space around its
+    // number is ignored too, and an error quotes the element as given.
+    let template = r#"{
+        "specificationVersion": "jobtemplate-2023-09",
+        "extensions": ["EXPR"],
+        "name": "Test",
+        "parameterDefinitions": [
+            {"name": "LI", "type": "LIST[INT]"},
+            {"name": "LF", "type": "LIST[FLOAT]"},
+            {"name": "LL", "type": "LIST[LIST[INT]]"}
+        ],
+        "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "echo"}}}}]
+    }"#;
+    let values = preprocess_numeric(
+        template,
+        &[
+            ("LI", r#"[1, " 2 ", "\t3\n"]"#),
+            ("LF", r#"[1.5, " 2.50 "]"#),
+            ("LL", r#"[[1, " 2"], ["\u00a03"]]"#),
+        ],
+    )
+    .unwrap();
+    assert_eq!(values["LI"].value.to_display_string(), "[1, 2, 3]");
+    assert_eq!(values["LF"].value.to_display_string(), "[1.5, 2.50]");
+    assert_eq!(values["LL"].value.to_display_string(), "[[1, 2], [3]]");
+    let err = preprocess_numeric(
+        template,
+        &[("LI", r#"[" 2 0 "]"#), ("LF", "[1.5]"), ("LL", "[[1]]")],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: Parameter 'LI': item[0]: Value ' 2 0 ' is not a valid integer or integer string."
+    );
+}
+
+/// The list parameters of [`list_parameter_string_elements_ignore_white_space`], with
+/// defaults so that a test can supply one of them.
+const NUMERIC_LISTS_TEMPLATE: &str = r#"{
+    "specificationVersion": "jobtemplate-2023-09",
+    "extensions": ["EXPR"],
+    "name": "Test",
+    "parameterDefinitions": [
+        {"name": "LI", "type": "LIST[INT]", "default": [0]},
+        {"name": "LF", "type": "LIST[FLOAT]", "default": [0.5]},
+        {"name": "LL", "type": "LIST[LIST[INT]]", "default": [[0]]}
+    ],
+    "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "echo"}}}}]
+}"#;
+
+fn native_strings(items: &[&str]) -> openjd_expr::ExprValue {
+    openjd_expr::ExprValue::make_list(
+        items
+            .iter()
+            .map(|s| openjd_expr::ExprValue::String(s.to_string()))
+            .collect(),
+        openjd_expr::ExprType::STRING,
+    )
+    .unwrap()
+}
+
+fn native_float(text: &str) -> openjd_expr::ExprValue {
+    openjd_expr::ExprValue::Float(
+        openjd_expr::value::Float64::with_str(text.parse().unwrap(), text.to_string()).unwrap(),
+    )
+}
+
+#[test]
+fn native_list_parameter_values_coerce_like_json_text() {
+    // A list value can arrive as JSON text (the CLI's `-p`) or as a native
+    // list (an API caller such as the Python bindings). Both go through the
+    // same element coercion, so they give identical results: string
+    // elements are numbers with the white space around them ignored, and a
+    // FLOAT string keeps its spelling.
+    use openjd_expr::ExprValue;
+    let ints = ExprValue::make_list(
+        vec![ExprValue::Int(1), ExprValue::Int(2)],
+        openjd_expr::ExprType::INT,
+    )
+    .unwrap();
+    // A flat native list cannot mix numbers and strings (`make_list` refuses
+    // it), but a LIST[LIST[INT]] can hold a list of each.
+    let mixed_nested = ExprValue::ListList(
+        vec![ints, native_strings(&[" 3", "4\t"])],
+        openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap(),
+        0,
+    );
+    let mixed_floats = ExprValue::make_list(
+        vec![ExprValue::Int(1), native_float("1.50")],
+        openjd_expr::ExprType::FLOAT,
+    )
+    .unwrap();
+    for (native, json, expected) in [
+        (
+            ("LI", native_strings(&[" 1", "2 ", "\t3\n"])),
+            ("LI", r#"[" 1", "2 ", "\t3\n"]"#),
+            "[1, 2, 3]",
+        ),
+        (
+            ("LF", native_strings(&[" 2.50 ", "\u{a0}1e3"])),
+            ("LF", r#"[" 2.50 ", "\u00a01e3"]"#),
+            "[2.50, 1e3]",
+        ),
+        (
+            ("LF", mixed_floats),
+            ("LF", r#"[1, "1.50"]"#),
+            "[1.0, 1.50]",
+        ),
+        (
+            (
+                "LL",
+                ExprValue::ListList(
+                    vec![native_strings(&[" 1", "2"]), native_strings(&["3 "])],
+                    openjd_expr::ExprType::list(openjd_expr::ExprType::STRING).unwrap(),
+                    0,
+                ),
+            ),
+            ("LL", r#"[[" 1", "2"], ["3 "]]"#),
+            "[[1, 2], [3]]",
+        ),
+        (
+            ("LL", mixed_nested),
+            ("LL", r#"[[1, 2], [" 3", "4\t"]]"#),
+            "[[1, 2], [3, 4]]",
+        ),
+    ] {
+        let name = native.0;
+        let from_native = preprocess_values(NUMERIC_LISTS_TEMPLATE, &[native])
+            .unwrap_or_else(|e| panic!("{name} native: {e}"));
+        let from_json = preprocess_numeric(NUMERIC_LISTS_TEMPLATE, &[json])
+            .unwrap_or_else(|e| panic!("{name} JSON {}: {e}", json.1));
+        // Compare the display too: value equality ignores a float's spelling.
+        assert_eq!(from_native[name].value.to_display_string(), expected);
+        assert_eq!(
+            from_json[name].value.to_display_string(),
+            expected,
+            "{name}"
+        );
+        assert_eq!(from_native[name].value, from_json[name].value, "{name}");
+    }
+}
+
+#[test]
+fn a_native_path_element_is_not_read_as_a_number() {
+    // A documented difference from JSON text: a path element is refused under an
+    // INT or FLOAT element type, where the same text as a JSON string is a number.
+    use openjd_expr::{ExprType, ExprValue};
+    let paths = || {
+        ExprValue::make_list(
+            vec![ExprValue::new_path("1", PathFormat::Posix)],
+            ExprType::PATH,
+        )
+        .unwrap()
+    };
+    for (native, expected) in [
+        (
+            ("LI", paths()),
+            "Validation error: Parameter 'LI': item[0]: Cannot coerce path to INT",
+        ),
+        (
+            ("LF", paths()),
+            "Validation error: Parameter 'LF': item[0]: Cannot coerce path to FLOAT",
+        ),
+        (
+            (
+                "LL",
+                ExprValue::ListList(vec![paths()], ExprType::list(ExprType::PATH).unwrap(), 0),
+            ),
+            "Validation error: Parameter 'LL': item[0][0]: Cannot coerce path to INT",
+        ),
+    ] {
+        let err = preprocess_values(NUMERIC_LISTS_TEMPLATE, &[native]).unwrap_err();
+        assert_eq!(err.to_string(), expected);
+    }
+    // A range expression in a hand-built list of lists names its type.
+    let range = ExprValue::RangeExpr("1-3".parse().unwrap());
+    let err = preprocess_values(
+        NUMERIC_LISTS_TEMPLATE,
+        &[(
+            "LL",
+            ExprValue::ListList(vec![range], ExprType::RANGE_EXPR, 0),
+        )],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Validation error: Parameter 'LL': item[0]: Value is not a list for parameter type LIST[INT]. Got range_expr."
+    );
+}
+
+#[test]
+fn an_empty_native_list_of_lists_becomes_a_list_of_int_lists() {
+    // An empty list of lists has no inner list to check, so its element type is
+    // what decides it. Whatever that type, a LIST[LIST[INT]] value comes out as
+    // `list[list[int]]`, as the JSON text `[]` does, and joins with other int lists.
+    use openjd_expr::{ExprType, ExprValue};
+    for element_type in [
+        ExprType::list(ExprType::STRING).unwrap(),
+        ExprType::list(ExprType::BOOL).unwrap(),
+        ExprType::list(ExprType::INT).unwrap(),
+        ExprType::NULLTYPE,
+    ] {
+        let native = ExprValue::ListList(vec![], element_type.clone(), 0);
+        let values = preprocess_values(NUMERIC_LISTS_TEMPLATE, &[("LL", native)])
+            .unwrap_or_else(|e| panic!("{element_type}: {e}"));
+        let json = preprocess_numeric(NUMERIC_LISTS_TEMPLATE, &[("LL", "[]")]).unwrap();
+        assert_eq!(
+            values["LL"].value.expr_type(),
+            ExprType::list(ExprType::list(ExprType::INT).unwrap()).unwrap(),
+            "{element_type}"
+        );
+        assert_eq!(values["LL"].value.expr_type(), json["LL"].value.expr_type());
+    }
+}
+
+#[test]
+fn native_list_parameter_values_reject_a_bad_element_like_json_text() {
+    // An element that is not a number, a numeric string, or (for FLOAT) an
+    // int is refused with the scalar type's message, naming its position.
+    use openjd_expr::ExprValue;
+    // (native value, the same value as JSON text, the expected error)
+    type Case<'a> = ((&'a str, ExprValue), (&'a str, &'a str), &'a str);
+    let cases: Vec<Case> = vec![
+        (
+            ("LI", native_strings(&["1", "1 000"])),
+            ("LI", r#"["1", "1 000"]"#),
+            "Validation error: Parameter 'LI': item[1]: Value '1 000' is not a valid integer or integer string.",
+        ),
+        (
+            ("LF", native_strings(&["abc"])),
+            ("LF", r#"["abc"]"#),
+            "Validation error: Parameter 'LF': item[0]: Value 'abc' is not a valid float.",
+        ),
+        (
+            ("LI", ExprValue::make_list(vec![ExprValue::Bool(true)], openjd_expr::ExprType::BOOL).unwrap()),
+            ("LI", "[true]"),
+            "Validation error: Parameter 'LI': item[0]: Value 'true' is not a valid integer or integer string.",
+        ),
+        (
+            ("LL", ExprValue::ListList(vec![native_strings(&["1"]), native_strings(&["2", "x"])], openjd_expr::ExprType::list(openjd_expr::ExprType::STRING).unwrap(), 0)),
+            ("LL", r#"[["1"], ["2", "x"]]"#),
+            "Validation error: Parameter 'LL': item[1][1]: Value 'x' is not a valid integer or integer string.",
+        ),
+        (
+            ("LL", native_strings(&["1"])),
+            ("LL", r#"["1"]"#),
+            "Validation error: Parameter 'LL': item[0]: Value is not a list for parameter type LIST[INT]. Got a string.",
+        ),
+        (
+            ("LL", ExprValue::make_list(vec![ExprValue::Int(1)], openjd_expr::ExprType::INT).unwrap()),
+            ("LL", "[1]"),
+            "Validation error: Parameter 'LL': item[0]: Value is not a list for parameter type LIST[INT]. Got a number.",
+        ),
+        (
+            ("LL", ExprValue::make_list(vec![native_float("1.5")], openjd_expr::ExprType::FLOAT).unwrap()),
+            ("LL", "[1.5]"),
+            "Validation error: Parameter 'LL': item[0]: Value is not a list for parameter type LIST[INT]. Got a number.",
+        ),
+        (
+            (
+                "LL",
+                ExprValue::make_list(
+                    vec![ExprValue::new_path("1", PathFormat::Posix)],
+                    openjd_expr::ExprType::PATH,
+                )
+                .unwrap(),
+            ),
+            ("LL", r#"["1"]"#),
+            "Validation error: Parameter 'LL': item[0]: Value is not a list for parameter type LIST[INT]. Got a string.",
+        ),
+        (
+            ("LL", ExprValue::ListList(vec![ExprValue::Null], openjd_expr::ExprType::list(openjd_expr::ExprType::INT).unwrap(), 0)),
+            ("LL", "[null]"),
+            "Validation error: Parameter 'LL': item[0]: Value is not a list for parameter type LIST[INT]. Got null.",
+        ),
+        (
+            ("LL", ExprValue::make_list(vec![ExprValue::Bool(false)], openjd_expr::ExprType::BOOL).unwrap()),
+            ("LL", "[false]"),
+            "Validation error: Parameter 'LL': item[0]: Value is not a list for parameter type LIST[INT]. Got a boolean.",
+        ),
+    ];
+    for (native, json, expected) in cases {
+        let from_native = preprocess_values(NUMERIC_LISTS_TEMPLATE, &[native]).unwrap_err();
+        let from_json = preprocess_numeric(NUMERIC_LISTS_TEMPLATE, &[json]).unwrap_err();
+        assert_eq!(from_native.to_string(), expected, "native {}", json.1);
+        assert_eq!(from_json.to_string(), expected, "JSON {}", json.1);
+    }
+}
+
+#[test]
+fn list_parameter_defaults_and_item_constraints_take_numeric_strings() {
+    // Template Schemas §2.13, §2.14 and §2.16: a list parameter's `default`
+    // and item `allowedValues`, `minValue` and `maxValue` may give a number as
+    // a numeric string, as a scalar INT or FLOAT default may. White space
+    // around it is ignored (§7.5), and a LIST[FLOAT] default string item keeps
+    // its spelling while a number item renders as the number.
+    let template = r#"{
+        "specificationVersion": "jobtemplate-2023-09",
+        "extensions": ["EXPR"],
+        "name": "Test",
+        "parameterDefinitions": [
+            {"name": "LI", "type": "LIST[INT]", "default": [" 1", "2 ", 3],
+             "item": {"minValue": "\t1", "maxValue": " 5 ", "allowedValues": [1, " 2", "3", 4]}},
+            {"name": "LF", "type": "LIST[FLOAT]", "default": [1.50, "2.50", " 3.250\t"],
+             "item": {"minValue": " 0.5", "maxValue": "9.5 ", "allowedValues": [1.5, " 2.5", "3.25", "4"]}},
+            {"name": "LL", "type": "LIST[LIST[INT]]", "default": [[" 1", 2], ["3 "]],
+             "item": {"item": {"minValue": " 0", "maxValue": "3 "}}},
+            {"name": "F", "type": "FLOAT", "default": " 2.50 "}
+        ],
+        "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "echo"}}}}]
+    }"#;
+    let values = preprocess_numeric(template, &[]).unwrap();
+    assert_eq!(values["LI"].value.to_display_string(), "[1, 2, 3]");
+    assert_eq!(values["LF"].value.to_display_string(), "[1.5, 2.50, 3.250]");
+    assert_eq!(values["LL"].value.to_display_string(), "[[1, 2], [3]]");
+    // The same as a scalar FLOAT default.
+    assert_eq!(values["F"].value.to_display_string(), "2.50");
+    // A string item constraint still rejects a value outside it.
+    for (name, value, expected) in [
+        (
+            "LI",
+            "[6]",
+            "Validation error: Parameter 'LI': item[0] value 6 exceeds maximum 5",
+        ),
+        (
+            "LF",
+            "[9.75]",
+            "Validation error: Parameter 'LF': item[0] value 9.75 exceeds maximum 9.5",
+        ),
+        (
+            "LL",
+            "[[4]]",
+            "Validation error: Parameter 'LL': item[0][0] value 4 exceeds maximum 3",
+        ),
+    ] {
+        let err = preprocess_numeric(template, &[(name, value)]).unwrap_err();
+        assert_eq!(err.to_string(), expected, "{name}={value}");
+    }
+}
+
+#[test]
+fn list_parameter_default_rejects_a_string_that_is_not_a_number() {
+    for (param, expected) in [
+        (
+            r#"{"name": "LI", "type": "LIST[INT]", "default": ["1 000"]}"#,
+            "Validation error: 'jobtemplate-2023-09' failed checks: parameterDefinitions[0]: Cannot parse '1 000' as integer",
+        ),
+        (
+            r#"{"name": "LF", "type": "LIST[FLOAT]", "default": ["1.5x"]}"#,
+            "Validation error: 'jobtemplate-2023-09' failed checks: parameterDefinitions[0]: Cannot parse '1.5x' as float",
+        ),
+        (
+            r#"{"name": "LF", "type": "LIST[FLOAT]", "item": {"maxValue": "1 0"}}"#,
+            "Validation error: 'jobtemplate-2023-09' failed checks: parameterDefinitions[0]: Cannot parse '1 0' as float",
+        ),
+        (
+            r#"{"name": "LL", "type": "LIST[LIST[INT]]", "default": [["\u200b1"]]}"#,
+            "Validation error: 'jobtemplate-2023-09' failed checks: parameterDefinitions[0]: Cannot parse '\u{200b}1' as integer",
+        ),
+    ] {
+        let v: serde_json::Value = serde_saphyr::from_str(&format!(
+            r#"{{"specificationVersion": "jobtemplate-2023-09", "extensions": ["EXPR"], "name": "T",
+                "parameterDefinitions": [{param}],
+                "steps": [{{"name": "S", "script": {{"actions": {{"onRun": {{"command": "echo"}}}}}}}}]}}"#
+        ))
+        .unwrap();
+        let err = decode_job_template(v, Some(&["EXPR"]), &CallerLimits::default())
+            .expect_err(param)
+            .to_string();
+        assert_eq!(err, expected, "{param}");
+    }
+}
+
+#[test]
+fn list_float_default_value_writes_a_string_item_as_a_json_string() {
+    // The text job creation parses (and `MergedParameterDefinition::default` holds):
+    // a numeric-string item is a JSON string with its spelling and no white space, a
+    // number item a JSON number.
+    let v: serde_json::Value = serde_saphyr::from_str(
+        r#"{"specificationVersion": "jobtemplate-2023-09", "extensions": ["EXPR"], "name": "T",
+            "parameterDefinitions": [
+                {"name": "LF", "type": "LIST[FLOAT]", "default": [1.50, "2.50", " 3.250\t", 4]},
+                {"name": "LI", "type": "LIST[INT]", "default": [" 1", 2]}
+            ],
+            "steps": [{"name": "S", "script": {"actions": {"onRun": {"command": "echo"}}}}]}"#,
+    )
+    .unwrap();
+    let jt = decode_job_template(v, Some(&["EXPR"]), &CallerLimits::default()).unwrap();
+    let params = jt.parameter_definitions.as_ref().unwrap();
+    assert_eq!(
+        params[0].default_value().as_deref(),
+        Some(r#"[1.5,"2.50","3.250",4.0]"#)
+    );
+    assert_eq!(params[1].default_value().as_deref(), Some("[1,2]"));
+    let merged = openjd_model::merge_job_parameter_definitions(&jt, &[]).unwrap();
+    assert_eq!(merged[0].default, params[0].default_value());
+}
+
+#[test]
+fn create_job_orders_parameters_by_template_definition_then_name() {
+    // `Job.parameters` lists the job template's parameters in definition
+    // order, then any other parameter in the values (here, those an
+    // environment template contributes) in byte-wise name order. Each run builds a
+    // fresh `JobParameterValues` HashMap, whose iteration order is seeded
+    // per map, so an order taken from the map can differ between runs.
+    let td = TestDirs::new();
+    let jt = decode_job_template(
+        minimal_job_template(
+            r#"{"name": "Zeta", "type": "STRING", "default": "z"},
+               {"name": "Alpha", "type": "INT", "default": 1},
+               {"name": "Mid", "type": "STRING", "default": "m"},
+               {"name": "Beta", "type": "FLOAT", "default": 2.5},
+               {"name": "Omega", "type": "STRING", "default": "o"},
+               {"name": "Gamma", "type": "STRING", "default": "g"}"#,
+        ),
+        None,
+        &CallerLimits::default(),
+    )
+    .unwrap();
+    let env = decode_environment_template(
+        minimal_env_template(
+            r#"{"name": "EnvY", "type": "STRING", "default": "y"},
+               {"name": "EnvB", "type": "STRING", "default": "b"},
+               {"name": "envA", "type": "STRING", "default": "a"},
+               {"name": "Mid", "type": "STRING", "default": "e"}"#,
+        ),
+        None,
+        &CallerLimits::default(),
+    )
+    .unwrap();
+    let expected = [
+        "Zeta", "Alpha", "Mid", "Beta", "Omega", "Gamma", "EnvB", "EnvY", "envA",
+    ];
+    for run in 0..32 {
+        let processed = preprocess_job_parameters(
+            &jt,
+            &JobParameterInputValues::new(),
+            std::slice::from_ref(&env),
+            &openjd_model::PathParameterOptions {
+                job_template_dir: td.template(),
+                current_working_dir: td.cwd(),
+                allow_template_dir_walk_up: false,
+                path_format: PathFormat::host(),
+                allow_uri_path_values: true,
+            },
+        )
+        .unwrap();
+        let job = create_job(&jt, &processed, &jt.default_validation_context()).unwrap();
+        let names: Vec<&str> = job.parameters.keys().map(String::as_str).collect();
+        assert_eq!(names, expected, "run {run}");
+        for (key, param) in &job.parameters {
+            assert_eq!(key, &param.name, "run {run}");
+        }
+    }
 }

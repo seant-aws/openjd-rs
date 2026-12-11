@@ -25,6 +25,8 @@ replaces all of that with async/await, channels, and cancellation tokens.
 | [runners.md](runners.md) | EnvironmentScriptRunner and StepScriptRunner, two-phase embedded file flow |
 | [embedded-files.md](embedded-files.md) | Two-phase file materialization, let binding integration, cross-user permissions |
 | [cross-user.md](cross-user.md) | Cross-user subprocess execution, signal delivery, file ownership (POSIX) |
+| [embedded-cross-user-helper.md](embedded-cross-user-helper.md) | The persistent cross-user helper binary: embedding, authentication token, wire protocol |
+| [cross-user-subprocess-issues.md](cross-user-subprocess-issues.md) | Cross-user subprocess startup issues and the plan for them |
 | [cross-user-testing.md](cross-user-testing.md) | Docker-based test infrastructure for cross-user functionality |
 | [tempdir.md](tempdir.md) | Secure temp directory creation, sticky bit validation, cleanup |
 | [logging.md](logging.md) | LogContent bitflags, structured kv metadata, session_log! macro, banners |
@@ -37,7 +39,7 @@ The primary consumer is the Deadline Cloud worker agent. Understanding its usage
 drove the API design:
 
 1. Agent creates a `Session` with `SessionConfig` (session_id, job parameters, path mapping
-   rules, user, callback, os_env_vars, session_root_directory, revision_extensions).
+   rules, user, callback, os_env_vars, session_root_directory, profile).
 2. The callback fires on every action start, `openjd_*` directive, and action completion —
    the agent forwards these to the Deadline service as real-time progress updates.
 3. Actions (`enter_environment`, `exit_environment`, `run_task`) are async — the agent
@@ -53,8 +55,8 @@ for the full comparison table.
 
 ## Normative References
 
-- [2023-09-Template-Schemas](../../../openjd-specifications/wiki/2023-09-Template-Schemas.md) — Formal specification (sessions, environments, actions, embedded files)
-- [How-Jobs-Are-Run](../../../openjd-specifications/wiki/How-Jobs-Are-Run.md) — Runtime behavior specification
+- [2023-09-Template-Schemas](https://github.com/OpenJobDescription/openjd-specifications/wiki/2023-09-Template-Schemas) — Formal specification (sessions, environments, actions, embedded files)
+- [How-Jobs-Are-Run](https://github.com/OpenJobDescription/openjd-specifications/wiki/How-Jobs-Are-Run) — Runtime behavior specification
 
 ## Specification Version Coverage
 

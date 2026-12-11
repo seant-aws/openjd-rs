@@ -5,6 +5,7 @@
 //! Job parameter definitions per spec §2.
 
 use super::constrained_strings::{Description, Identifier};
+use super::expr_parameters::RangeExprLengthCheck;
 use crate::types::{DataFlow, ObjectType};
 use serde::Deserialize;
 
@@ -36,6 +37,38 @@ impl<T> NullableVec<T> {
     pub fn is_none(&self) -> bool {
         self.0.is_none()
     }
+}
+
+/// Checks a STRING or PATH parameter value against `minLength`/`maxLength`.
+///
+/// Length is the value's Unicode scalar value count, not its UTF-8 byte
+/// length (Template Schemas §7; `specs/model/parameters.md` "Length
+/// measurement"). The template-level `check_constraints` of
+/// [`JobStringParameterDefinition`] and [`JobPathParameterDefinition`], and
+/// the merged-definition check that `preprocess_job_parameters` and
+/// `create_job` run, all route through this function.
+pub(crate) fn check_value_char_len(
+    name: &str,
+    value: &str,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+) -> Result<(), String> {
+    let char_len = value.chars().count();
+    if let Some(min) = min_length {
+        if char_len < min {
+            return Err(format!(
+                "Parameter '{name}': value length {char_len} is less than minimum {min}"
+            ));
+        }
+    }
+    if let Some(max) = max_length {
+        if char_len > max {
+            return Err(format!(
+                "Parameter '{name}': value length {char_len} exceeds maximum {max}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for NullableVec<T> {
@@ -250,18 +283,24 @@ impl JobParameterDefinition {
         }
     }
 
-    #[allow(
-        missing_docs,
-        reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
-    )]
+    /// The default as text that job creation parses with the declared type: the value
+    /// itself for a scalar, and JSON for a list.
+    ///
+    /// A `LIST[FLOAT]` default item written as a numeric string is a JSON string holding
+    /// its spelling without white space (`[1.5,"2.50"]` for `default: [1.5, " 2.50"]`),
+    /// so it keeps that spelling (Template Schemas §2.14); a number item is a JSON number.
+    /// A caller that reads the JSON back must accept both forms for each item.
     pub fn default_value(&self) -> Option<String> {
         match self {
             Self::STRING(p) => p.default.clone(),
             Self::INT(p) => p.default.as_ref().map(|v| v.to_string()),
-            Self::FLOAT(p) => p
-                .default
-                .as_ref()
-                .map(|v| v.1.clone().unwrap_or_else(|| v.0.to_string())),
+            // A default given as a string keeps its spelling (Template Schemas
+            // §7.5). One given as a number is written as a computed float is,
+            // CPython's `repr` (Expression Language §1.3.4): `2` is `2.0`.
+            Self::FLOAT(p) => p.default.as_ref().map(|v| {
+                v.1.clone()
+                    .unwrap_or_else(|| openjd_expr::value::format_float(v.0))
+            }),
             Self::PATH(p) => p.default.clone(),
             Self::BOOL(p) => p.default.as_ref().map(|v| v.0.to_string()),
             Self::RANGE_EXPR(p) => p.default.clone(),
@@ -277,9 +316,19 @@ impl JobParameterDefinition {
                 let ints: Vec<i64> = v.iter().map(|i| i.0).collect();
                 serde_json::to_string(&ints).unwrap_or_default()
             }),
+            // An item written as a numeric string keeps its spelling (without the
+            // white space around it, Template Schemas §7.5), so it is written back as
+            // a JSON string; job creation parses it as a `<floatstring>`, as it does a
+            // FLOAT default. A number item is written as the number.
             Self::LIST_FLOAT(p) => p.default.as_ref().map(|v| {
-                let floats: Vec<f64> = v.iter().map(|f| f.0).collect();
-                serde_json::to_string(&floats).unwrap_or_default()
+                let items: Vec<serde_json::Value> = v
+                    .iter()
+                    .map(|f| match &f.1 {
+                        Some(text) => serde_json::Value::String(text.clone()),
+                        None => serde_json::json!(f.0),
+                    })
+                    .collect();
+                serde_json::to_string(&items).unwrap_or_default()
             }),
             Self::LIST_BOOL(p) => p.default.as_ref().map(|v| {
                 let bools: Vec<bool> = v.iter().map(|b| b.0).collect();
@@ -557,10 +606,18 @@ impl JobParameterDefinition {
         }
     }
 
-    #[allow(
-        missing_docs,
-        reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
-    )]
+    /// Check a value against this definition's constraints. A RANGE_EXPR
+    /// string is checked against `minLength` and `maxLength` as written,
+    /// and a `range_expr` in canonical form. Template validation and job
+    /// creation check a Job Parameter's RANGE_EXPR lengths only in a
+    /// document that lists `ENV_PARAMS`, and then a string's canonical form
+    /// too (Template Schemas §2.10); an Environment parameter's are always
+    /// checked both ways (§4.5 item 4).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the parameter when the value breaks a
+    /// constraint or is not of the definition's type.
     pub fn check_constraints(&self, value: &openjd_expr::ExprValue) -> Result<(), String> {
         // Extract string representation for base type constraint checking
         let s;
@@ -597,10 +654,53 @@ impl JobParameterDefinition {
         }
     }
 
-    #[allow(
-        missing_docs,
-        reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
-    )]
+    /// [`check_constraints`](Self::check_constraints) with the rule for an
+    /// Environment parameter (§4.5 item 4): a RANGE_EXPR string's canonical
+    /// form must also satisfy `minLength` and `maxLength`. It changes nothing
+    /// for the other types.
+    ///
+    /// This is only part of an Environment parameter value's check: job
+    /// creation and template validation also apply the 1024-character limit
+    /// of §4.5 item 5 on a STRING or PATH value and each element of a
+    /// `LIST[STRING]` or `LIST[PATH]` one, which this method does not.
+    pub(crate) fn check_environment_parameter_constraints(
+        &self,
+        value: &openjd_expr::ExprValue,
+    ) -> Result<(), String> {
+        match (self, value) {
+            (Self::RANGE_EXPR(p), openjd_expr::ExprValue::String(s)) => {
+                match s.parse::<openjd_expr::RangeExpr>() {
+                    Ok(r) => super::check_range_expr_lengths(
+                        p.name.as_str(),
+                        Some(s),
+                        &r,
+                        p.min_length,
+                        p.max_length,
+                    ),
+                    // Reported as not a range expression.
+                    Err(_) => self.check_constraints(value),
+                }
+            }
+            _ => self.check_constraints(value),
+        }
+    }
+
+    /// Check the definition at template validation: that its `default`
+    /// satisfies its constraints, and its `userInterface`. For STRING, PATH,
+    /// INT and FLOAT it also checks that the constraints are consistent
+    /// (`minLength ≤ maxLength`, `minValue ≤ maxValue`, and `allowedValues`
+    /// non-empty; STRING, PATH and FLOAT also check each allowed value
+    /// against those bounds, and INT does not). For BOOL, RANGE_EXPR and the
+    /// LIST types it checks only `default` and `userInterface`, so, for
+    /// example, a RANGE_EXPR with `minLength: 5` and `maxLength: 3` and no
+    /// `default` passes. A RANGE_EXPR `default` is not checked against
+    /// `minLength` and `maxLength`, the rule for a document that does not
+    /// list `ENV_PARAMS`; template validation applies the declaring
+    /// document's rule (§2.10, §4.5 item 4).
+    ///
+    /// # Errors
+    ///
+    /// Returns every message found.
     pub fn validate_definition(
         &self,
         limits: &super::validate_v2023_09::EffectiveLimits,
@@ -618,6 +718,23 @@ impl JobParameterDefinition {
             Self::LIST_FLOAT(p) => p.validate_definition(),
             Self::LIST_BOOL(p) => p.validate_definition(),
             Self::LIST_LIST_INT(p) => p.validate_definition(),
+        }
+    }
+
+    /// [`validate_definition`](Self::validate_definition) with the RANGE_EXPR
+    /// length rule `length_check`, [`RangeExprLengthCheck::for_job_parameter`]
+    /// of the document that declares the definition (§2.10). It changes
+    /// nothing for the other types. An Environment parameter's `default` is
+    /// not in its definition, so its rule (§4.5 item 4) is applied where
+    /// that `default` is checked.
+    pub(crate) fn validate_definition_with(
+        &self,
+        limits: &super::validate_v2023_09::EffectiveLimits,
+        length_check: RangeExprLengthCheck,
+    ) -> Result<(), Vec<String>> {
+        match self {
+            Self::RANGE_EXPR(p) => p.validate_definition_with(length_check),
+            _ => self.validate_definition(limits),
         }
     }
 }
@@ -740,23 +857,7 @@ impl JobStringParameterDefinition {
         reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
     )]
     pub fn check_constraints(&self, value: &str) -> Result<(), String> {
-        let char_len = value.chars().count();
-        if let Some(min) = self.min_length {
-            if char_len < min {
-                return Err(format!(
-                    "Parameter '{}': value length {} is less than minimum {min}",
-                    self.name, char_len
-                ));
-            }
-        }
-        if let Some(max) = self.max_length {
-            if char_len > max {
-                return Err(format!(
-                    "Parameter '{}': value length {} exceeds maximum {max}",
-                    self.name, char_len
-                ));
-            }
-        }
+        check_value_char_len(self.name.as_str(), value, self.min_length, self.max_length)?;
         if let Some(allowed) = self.allowed_values.as_ref() {
             if !allowed.iter().any(|a| a == value) {
                 return Err(format!(
@@ -1061,7 +1162,9 @@ impl JobIntParameterDefinition {
         reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
     )]
     pub fn check_constraints(&self, value: &str) -> Result<(), String> {
-        let parsed: i64 = value.parse().map_err(|_| {
+        // An `<intstring>`: white space around the number is ignored
+        // (Template Schemas §7.5).
+        let parsed: i64 = value.trim().parse().map_err(|_| {
             format!(
                 "Parameter '{}': value '{value}' is not a valid integer",
                 self.name
@@ -1215,7 +1318,9 @@ impl JobFloatParameterDefinition {
         reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
     )]
     pub fn check_constraints(&self, value: &str) -> Result<(), String> {
-        let parsed: f64 = value.parse().map_err(|_| {
+        // A `<floatstring>`: white space around the number is ignored
+        // (Template Schemas §7.5).
+        let parsed: f64 = value.trim().parse().map_err(|_| {
             format!(
                 "Parameter '{}': value '{value}' is not a valid float",
                 self.name
@@ -1401,23 +1506,7 @@ impl JobPathParameterDefinition {
         reason = "missing-docs burn-down: predates the lint; document these items, then delete this attribute"
     )]
     pub fn check_constraints(&self, value: &str) -> Result<(), String> {
-        let char_len = value.chars().count();
-        if let Some(min) = self.min_length {
-            if char_len < min {
-                return Err(format!(
-                    "Parameter '{}': value length {} is less than minimum {min}",
-                    self.name, char_len
-                ));
-            }
-        }
-        if let Some(max) = self.max_length {
-            if char_len > max {
-                return Err(format!(
-                    "Parameter '{}': value length {} exceeds maximum {max}",
-                    self.name, char_len
-                ));
-            }
-        }
+        check_value_char_len(self.name.as_str(), value, self.min_length, self.max_length)?;
         if let Some(allowed) = self.allowed_values.as_ref() {
             if !allowed.iter().any(|a| a == value) {
                 return Err(format!(

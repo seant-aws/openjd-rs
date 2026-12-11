@@ -4,21 +4,23 @@
 
 //! Template validation pipeline.
 //!
-//! Validates templates through multiple passes (passes 5–9 of the decode pipeline):
+//! Validates templates through multiple passes (passes 5–11 of the decode pipeline):
 //! - Pass 5: Enforce limits (EffectiveLimits)
 //! - Pass 6: Structural validation (EffectiveRules)
 //! - Pass 7: FEATURE_BUNDLE_1 (validate or reject)
 //! - Pass 8: Format strings (base or EXPR profile)
 //! - Pass 9: TASK_CHUNKING (validate or reject)
 //! - Pass 10: WRAP_ACTIONS (validate or reject, RFC 0008)
+//! - Pass 11: ENV_PARAMS (validate or reject, RFC 0010)
 
+pub(crate) mod env_params;
 mod feature_bundle_1;
 pub(crate) mod format_strings;
 pub(crate) mod helpers;
 mod limits;
 mod structure;
 mod task_chunking;
-mod wrap_actions;
+pub(crate) mod wrap_actions;
 
 use crate::error::{ModelError, ValidationErrors};
 use crate::template::*;
@@ -51,8 +53,10 @@ pub struct EffectiveLimits {
     pub max_task_param_range_len: usize,
     pub max_task_param_string_len: usize,
     pub max_job_param_string_len: usize,
-    pub max_command_len: usize,
-    pub max_description_len: usize,
+    // There is deliberately no command-length limit here: §5.1
+    // `<CommandString>` states that the specification imposes no maximum
+    // string length. A host that wants to bound command length has
+    // `CallerLimits::max_resolved_arg_len`.
     /// §4.4.2: maximum characters in an environment variable value (resolved).
     pub max_env_var_value_len: usize,
 }
@@ -89,12 +93,7 @@ impl EffectiveLimits {
             max_task_param_range_len: 1024,
             max_task_param_string_len: 1024,
             max_job_param_string_len: 1024,
-            max_command_len: 1024,
-            max_description_len: 2048,
-            // §4.4.2: environment variable value, 2048 characters. Its own
-            // field even though it matches max_description_len today — the
-            // two limits come from different spec sections (§7.2 vs §4.4.2)
-            // and must be able to move independently.
+            // §4.4.2: environment variable value, 2048 characters.
             max_env_var_value_len: 2048,
         }
     }
@@ -113,6 +112,11 @@ pub struct EffectiveRules {
     /// acceptable choice, and which wording the error uses when no action is
     /// defined. It does not make `onEnter` required.
     pub wrap_actions_enabled: bool,
+    /// The document lists `ENV_PARAMS`: an empty `hostRequirements` is
+    /// valid (§3.3 constraint 1 does not apply), a requirement whose
+    /// values may resolve to nothing is not counted as a duplicate, and an
+    /// attribute's `anyOf` or `allOf` may be one expression (§3.3.2).
+    pub env_params_enabled: bool,
 }
 
 impl EffectiveRules {
@@ -133,6 +137,7 @@ impl EffectiveRules {
         let fb1 = ctx.profile.has_extension(ModelExtension::FeatureBundle1);
         let chunking = ctx.profile.has_extension(ModelExtension::TaskChunking);
         let wrap_actions = ctx.profile.has_extension(ModelExtension::WrapActions);
+        let env_params = ctx.profile.has_extension(ModelExtension::EnvParams);
 
         let mut job_param_types: std::collections::HashSet<JobParameterType> = [
             JobParameterType::String,
@@ -172,6 +177,7 @@ impl EffectiveRules {
             allowed_task_param_types: task_param_types,
             allow_fmtstring_in_numeric_fields: fb1,
             wrap_actions_enabled: wrap_actions,
+            env_params_enabled: env_params,
         }
     }
 }
@@ -185,6 +191,15 @@ pub(crate) fn validate_job_template(
     let rules = EffectiveRules::from_context(ctx);
     let mut errors = ValidationErrors::default();
 
+    // ENV_PARAMS requires EXPR (Template Schemas §1.1 item 3). Every
+    // ENV_PARAMS rule assumes EXPR, so a document that breaks it is
+    // rejected with this error alone (and WRAP_ACTIONS' own prerequisite
+    // error, which is about the same list), before any pass runs.
+    if !env_params::check_expr_prerequisite(ctx, "§1.1 item 3", &mut errors) {
+        wrap_actions::check_expr_prerequisite(ctx, &mut errors);
+        return errors.into_result("JobTemplate");
+    }
+
     // Pass 5: Enforce limits
     limits::enforce_limits(jt, &limits, &mut errors);
 
@@ -194,14 +209,23 @@ pub(crate) fn validate_job_template(
     // Pass 7: FEATURE_BUNDLE_1 (validate or reject)
     feature_bundle_1::validate_feature_bundle_1(jt, ctx, &mut errors);
 
+    // What each `enableIf` is known to be here (§7.6 rule 5), which every
+    // check below that depends on one reads.
+    let known = format_strings::known_enable_ifs(jt, ctx);
+    // The Job Environments that entries name, for passes 8 and 11.
+    let job_envs = env_params::index_job_environments(jt, ctx, &known);
+
     // Pass 8: Format strings (base or EXPR profile)
-    format_strings::validate_format_strings(jt, ctx, &mut errors);
+    format_strings::validate_format_strings(jt, ctx, &known, &job_envs, &mut errors);
 
     // Pass 9: TASK_CHUNKING (validate or reject)
     task_chunking::validate_task_chunking(jt, ctx, &mut errors);
 
     // Pass 10: WRAP_ACTIONS (validate or reject, RFC 0008)
-    wrap_actions::validate_wrap_actions_job_template(jt, ctx, &mut errors);
+    wrap_actions::validate_wrap_actions_job_template(jt, ctx, &known, &mut errors);
+
+    // Pass 11: ENV_PARAMS (validate or reject, RFC 0010)
+    env_params::validate_env_params_job_template(jt, ctx, &known, &job_envs, &mut errors);
 
     errors.into_result("JobTemplate")
 }
@@ -215,43 +239,55 @@ pub fn validate_environment_template(
     let rules = EffectiveRules::from_context(ctx);
     let mut errors = ValidationErrors::default();
 
-    // Parameter definitions — environment templates have their own cap,
+    // An Environment Template has the Job Template's extension
+    // prerequisites (Template Schemas §1.2 item 3), so ENV_PARAMS requires
+    // EXPR here too; checked first, as for a Job Template.
+    if !env_params::check_expr_prerequisite(ctx, "§1.2 item 3", &mut errors) {
+        wrap_actions::check_expr_prerequisite(ctx, &mut errors);
+        return errors.into_result("EnvironmentTemplate");
+    }
+
+    // Parameter definitions. An Environment Template has its own cap,
     // held in `limits.max_env_template_param_count` so the rule is
     // revision-aware (and does NOT scale with FEATURE_BUNDLE_1 in 2023-09).
     if let Some(params) = &et.parameter_definitions {
-        if params.is_empty() {
-            errors.add(
-                &[],
-                "parameterDefinitions, if provided, must contain at least one element.",
-            );
-        }
-        if params.len() > limits.max_env_template_param_count {
-            errors.add(
-                &[],
-                format!(
-                    "parameterDefinitions must not contain more than {} elements.",
-                    limits.max_env_template_param_count
-                ),
-            );
-        }
-        let mut param_names = std::collections::HashSet::new();
-        for p in params {
-            if !param_names.insert(p.name().to_string()) {
-                errors.add(&[], format!("Duplicate parameter name: '{}'", p.name()));
-            }
-        }
-    }
-
-    // Validate the environment
-    let env = &et.environment;
-    let env_path = vec![crate::error::PathElement::Field("environment".into())];
-    if env.script.is_none() && env.variables.is_none() {
-        errors.add(
-            &env_path,
-            "must have at least one of 'script' or 'variables'.".to_string(),
+        let env_params = ctx.profile.has_extension(ModelExtension::EnvParams);
+        helpers::validate_parameter_definitions(
+            params,
+            &crate::error::path_field(&[], "parameterDefinitions"),
+            limits.max_env_template_param_count,
+            JobParameterDefinition::name,
+            // Each definition is a <JobParameterDefinition> (§1.2 item 4).
+            // In a document that lists ENV_PARAMS it is checked by the Job
+            // Template's rules (§2); otherwise only its count, its name's
+            // uniqueness and length, and its default's type are checked.
+            |p, p_path, errors| {
+                if env_params {
+                    structure::validate_job_parameter_definition(
+                        p, p_path, &limits, &rules, ctx, errors,
+                    );
+                } else {
+                    helpers::validate_parameter_name_length(p.name(), p_path, &limits, errors);
+                }
+            },
+            &mut errors,
         );
     }
-    structure::validate_single_environment(env, &limits, &rules, &env_path, &mut errors);
+
+    // Pass 5: Enforce limits on the environment. It runs after the
+    // parameter-definition checks, so their errors are listed first.
+    limits::enforce_environment_template_limits(et, &limits, &mut errors);
+
+    // Validate the environment
+    structure::validate_single_environment(
+        &et.environment,
+        &limits,
+        &rules,
+        ctx,
+        helpers::EnvPlacement::Declaring,
+        &crate::error::path_field(&[], "environment"),
+        &mut errors,
+    );
 
     // Pass 7: FEATURE_BUNDLE_1 (validate or reject)
     feature_bundle_1::validate_feature_bundle_1_environment_template(et, ctx, &mut errors);
@@ -261,6 +297,9 @@ pub fn validate_environment_template(
 
     // WRAP_ACTIONS gating (RFC 0008)
     wrap_actions::validate_wrap_actions_environment_template(et, ctx, &mut errors);
+
+    // ENV_PARAMS gating and Environment parameter definitions (RFC 0010)
+    env_params::validate_env_params_environment_template(et, ctx, &mut errors);
 
     errors.into_result("EnvironmentTemplate")
 }

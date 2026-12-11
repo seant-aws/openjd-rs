@@ -20,7 +20,7 @@ fn make_snapshot_diff(files: Vec<FileEntry>) -> SnapshotDiff {
     Manifest::new(HashAlgorithm::Xxh128, WHOLE_FILE_CHUNK_SIZE).with_files(files)
 }
 
-fn file(path: &str, hash: &str, size: u64, mtime: u64) -> FileEntry {
+fn file(path: &str, hash: &str, size: u64, mtime: i64) -> FileEntry {
     let mut f = FileEntry::file(path, size, mtime);
     f.hash = Some(hash.to_string());
     f
@@ -141,6 +141,47 @@ fn v2023_diff_non_whole_file_chunk_size_error() {
 
     let result = encode_snapshot_diff_v2023(&diff);
     assert!(result.is_err());
+}
+
+const V2023_OVERFLOW_MSG: &str = "v2023 totalSize: the file sizes sum past u64::MAX";
+
+fn overflowing_files() -> Vec<FileEntry> {
+    vec![file("a.txt", "h1", u64::MAX, 1), file("b.txt", "h2", 1, 1)]
+}
+
+#[test]
+fn v2023_snapshot_total_size_overflow_error() {
+    let snap = make_snapshot(overflowing_files());
+    let err = encode_snapshot_v2023(&snap).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("Manifest validation error: {V2023_OVERFLOW_MSG}")
+    );
+}
+
+#[test]
+fn v2023_diff_total_size_overflow_error() {
+    let diff = make_snapshot_diff(overflowing_files());
+    let err = encode_snapshot_diff_v2023(&diff).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("Manifest validation error: {V2023_OVERFLOW_MSG}")
+    );
+}
+
+#[test]
+fn v2023_total_size_at_u64_max_is_written_exactly() {
+    let files = vec![
+        file("a.txt", "h1", u64::MAX - 1, 1),
+        file("b.txt", "h2", 1, 1),
+    ];
+    for json in [
+        encode_snapshot_v2023(&make_snapshot(files.clone())).unwrap(),
+        encode_snapshot_diff_v2023(&make_snapshot_diff(files)).unwrap(),
+    ] {
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["totalSize"].as_u64(), Some(u64::MAX));
+    }
 }
 
 #[test]
@@ -808,4 +849,79 @@ fn v2023_diff_without_parent_manifest_hash() {
     let json = encode_snapshot_diff_v2023(&diff).unwrap();
     let decoded = decode_v2023(&json).unwrap();
     assert!(decoded.parent_manifest_hash.is_none());
+}
+
+// ===== Negative mtimes =====
+
+/// 1960-01-01T00:00:00 UTC, in microseconds since 1970: a time before 1970.
+const MTIME_1960: i64 = -315_619_200_000_000;
+
+fn decoded_mtimes(d: DecodedManifest) -> Vec<Option<i64>> {
+    let files = match d {
+        DecodedManifest::Snapshot(m) => m.files,
+        DecodedManifest::SnapshotDiff(m) => m.files,
+        DecodedManifest::AbsSnapshot(m) => m.files,
+        DecodedManifest::AbsSnapshotDiff(m) => m.files,
+    };
+    files.into_iter().map(|f| f.mtime).collect()
+}
+
+/// Every encoder writes a negative mtime as a negative JSON integer, which
+/// decodes to the same value.
+#[test]
+fn every_encoder_writes_a_negative_mtime() {
+    let rel = vec![
+        file("a.txt", "h1", 1, MTIME_1960),
+        file("b.txt", "h2", 1, i64::MIN),
+    ];
+    let abs = vec![
+        file("/tmp/a.txt", "h1", 1, MTIME_1960),
+        file("/tmp/b.txt", "h2", 1, i64::MIN),
+    ];
+    let abs_snapshot: AbsSnapshot =
+        Manifest::new(HashAlgorithm::Xxh128, WHOLE_FILE_CHUNK_SIZE).with_files(abs.clone());
+    let abs_diff: AbsSnapshotDiff =
+        Manifest::new(HashAlgorithm::Xxh128, WHOLE_FILE_CHUNK_SIZE).with_files(abs);
+    let encoded = [
+        (
+            "encode_snapshot_v2023",
+            encode_snapshot_v2023(&make_snapshot(rel.clone())),
+        ),
+        (
+            "encode_snapshot_diff_v2023",
+            encode_snapshot_diff_v2023(&make_snapshot_diff(rel.clone())),
+        ),
+        (
+            "encode_snapshot_v2025",
+            encode_snapshot_v2025(&make_snapshot(rel.clone())),
+        ),
+        (
+            "encode_snapshot_diff_v2025",
+            encode_snapshot_diff_v2025(&make_snapshot_diff(rel)),
+        ),
+        (
+            "encode_abs_snapshot_v2025",
+            encode_abs_snapshot_v2025(&abs_snapshot),
+        ),
+        (
+            "encode_abs_snapshot_diff_v2025",
+            encode_abs_snapshot_diff_v2025(&abs_diff),
+        ),
+    ];
+    for (name, json) in encoded {
+        let json = json.unwrap();
+        assert!(
+            json.contains(r#""mtime":-315619200000000,"#),
+            "{name}: {json}"
+        );
+        assert!(
+            json.contains(r#""mtime":-9223372036854775808,"#),
+            "{name}: {json}"
+        );
+        assert_eq!(
+            decoded_mtimes(decode_manifest(&json).unwrap()),
+            [Some(MTIME_1960), Some(i64::MIN)],
+            "{name}"
+        );
+    }
 }

@@ -8,30 +8,46 @@ the multidimensional space of task parameter values defined by a step's paramete
 ```rust
 impl StepParameterSpaceIterator {
     pub fn new(space: &StepParameterSpace) -> Result<Self, ModelError>
-    pub fn new_with_chunk_override(space: &StepParameterSpace, override_count: Option<usize>) -> Result<Self, ModelError>
+    pub fn new_with_chunk_override(space: &StepParameterSpace, override_count: Option<u64>) -> Result<Self, ModelError>
     pub fn names(&self) -> &HashSet<String>
-    pub fn len(&self) -> usize
+    pub fn len(&self) -> u64
     pub fn is_empty(&self) -> bool
-    pub fn get(&self, index: usize) -> Option<TaskParameterSet>
+    pub fn get(&self, index: u64) -> Option<TaskParameterSet>
     pub fn contains(&self, params: &TaskParameterSet) -> bool
     pub fn validate_containment(&self, params: &TaskParameterSet) -> Result<(), String>
     pub fn chunks_adaptive(&self) -> bool
     pub fn chunks_parameter_name(&self) -> Option<&str>
-    pub fn chunks_default_task_count(&self) -> Option<usize>
-    pub fn set_chunks_default_task_count(&mut self, value: usize)
+    pub fn chunks_default_task_count(&self) -> Option<u64>
+    pub fn set_chunks_default_task_count(&mut self, value: u64)
     pub fn reset(&mut self)
 }
 
 impl Iterator for StepParameterSpaceIterator {
     type Item = TaskParameterSet;
+    fn size_hint(&self) -> (usize, Option<usize>)
 }
 ```
 
 `new` returns `Result<Self, ModelError>` because construction can fail (e.g., if the
-product of parameter dimensions overflows `usize`). `get` returns `Option<TaskParameterSet>`
+product of parameter dimensions overflows `u64`). `get` returns `Option<TaskParameterSet>`
 (returns `None` for out-of-bounds indices, or for an adaptive space, where chunk
 boundaries are not a function of the index alone).
-`set_chunks_default_task_count` takes `&mut self` (no `Arc<AtomicUsize>` indirection).
+`set_chunks_default_task_count` takes `&mut self` (no `Arc<AtomicU64>` indirection).
+
+A space has at most one `CHUNK[INT]` parameter, as a template step does. `create_job`
+never emits more, and `new` rejects a hand-built or deserialized space with two, with
+`ModelError::DecodeValidation`: `Task parameters '<first>' and '<second>' are both
+CHUNK[INT]: only one CHUNK[INT] parameter is allowed per step.` The chunk metadata below
+describes one parameter, so a second would be chunked statically with its own size,
+missing from that metadata, with its `targetRuntimeSeconds` dropped without a signal. The
+check runs in definition order, before the second parameter's value bound (see
+"Chunking").
+
+**Divergence from the Python reference:** openjd-model-for-python's `StepParameterSpace`
+(the job-side model) does not check the count, and its `StepParameterSpaceIterator` takes
+its chunk metadata from the first `CHUNK[INT]` and iterates such a space. Neither
+implementation's `create_job` produces one: the template's `StepParameterSpaceDefinition`
+rejects a second `CHUNK[INT]` in both.
 
 `chunks_parameter_name` and `chunks_default_task_count` report for *any* chunked space,
 adaptive or not: both values are in the template, and a chunk override replaces the size.
@@ -39,14 +55,15 @@ Only `set_chunks_default_task_count` is adaptive-specific, because only an adapt
 is mutable mid-walk.
 
 `new_with_chunk_override` accepts an optional chunk size that overrides the template's
-`defaultTaskCount` for all chunk nodes. When `Some(n)`, it also suppresses adaptive
+`defaultTaskCount` of the chunked parameter. When `Some(n)`, it also suppresses adaptive
 chunking (the parameter is treated as static with chunk size `n`).
 
 `reset` rewinds the iterator so a fresh `Iterator::next` walk yields the same elements
-again, without rebuilding from the parameter space. For non-sequential (random-access)
-iterators it sets the internal `current_index` to 0; for sequential iterators (adaptive
-chunking) it delegates to the inner node iterator's reset.
-The adaptive `Arc<AtomicUsize>` chunk-size override set via
+again, without rebuilding from the parameter space. It always sets the internal
+`current_index` (the items returned so far, which `size_hint` reads and which is the
+random-access cursor) to 0; for sequential iterators (adaptive or CONTIGUOUS chunking) it
+also resets the inner node iterator.
+The adaptive `Arc<AtomicU64>` chunk-size override set via
 `set_chunks_default_task_count` is preserved across `reset` calls — `reset` does not
 restore the template's original `defaultTaskCount`.
 
@@ -117,15 +134,25 @@ are combined:
    - Bare names create leaf nodes (`RangeListNode` or `RangeExprNode`)
 3. Default (no expression): product of all parameters in definition order
 4. When adaptive chunking is active, the adaptive child is moved to the last
-   (innermost) position in the `ProductNode` so it varies fastest during iteration,
-   matching the Python reference implementation's behavior
+   (innermost) position of its `ProductNode` so it varies fastest during iteration,
+   with or without a combination expression, matching the Python reference
+   implementation's behavior: `P * B` with `P` adaptive iterates as `B * P`
+
+### Expansion order checks
+
+`tests/integration/test_expansion_order.rs` compares sequential iteration, random access
+and length with goldens from the Python reference (`scripts/expansion_goldens/`). Where
+the reference keeps the written direction of a descending range element, the expected
+order is the increasing order of [expr range-expr.md](../expr/range-expr.md). A property
+test (`tests/integration/test_expansion_order_prop.rs`) compares the same with a reference
+enumerator (`DEVELOPMENT.md`).
 
 ## Chunking
 
 Chunking divides a parameter's range into groups (chunks) for batch processing.
 
 `CHUNK[INT]` values are bounded to magnitudes below 2^62 (`CHUNK_INT_VALUE_BOUND`), a
-narrower domain than a range expression accepts (every `i64` except `i64::MIN`; see
+narrower domain than a range expression accepts (every `i64`; see
 [expr range-expr.md](../expr/range-expr.md#value-bounds)). The chunking arithmetic
 (`last - first + 1`, `value + 1` adjacency) is plain i64, which is exact inside that bound.
 `check_chunk_int_value_bound` rejects a list or range-expression range with a value at or
@@ -213,11 +240,19 @@ the offset and size of chunk `j` be computed without walking the chunks before i
 
 ### Noncontiguous Static Chunking
 
-`StaticChunkNode` computes chunk boundaries lazily via O(1) arithmetic. Its
+`StaticChunkNode` computes chunk boundaries lazily via arithmetic. Its
 `StaticLayout` holds the chunk count, base chunk size (`small = total / num_chunks`), and
-remainder count (`leftovers = total % num_chunks`); the first `leftovers` chunks take one
-more value. Both `StaticChunkNode` and `StaticChunkIterator` build chunk `i` with the
-shared `static_chunk()`.
+remainder count (`leftovers = total % num_chunks`); `leftovers` chunks take one more value,
+spread evenly as the Python `divide_chunk_sizes` spreads them, with the same rule as
+CONTIGUOUS chunking within an interval: chunk `i` starts at
+`i * small + ceil(i * leftovers / num_chunks)`. For example 10 values with
+`defaultTaskCount=3` are 4 chunks of 3, 2, 3 and 2 values. Finding the chunk that holds a
+value index is a binary search over the chunk starts, O(log num_chunks). Both
+`StaticChunkNode` and `StaticChunkIterator` build chunk `i` with the shared
+`static_chunk()`. A space walks its nodes' iterators only when it is adaptive or
+CONTIGUOUS (see "Sequential Iteration"), and it has only one `CHUNK[INT]` parameter, so no
+space reaches `StaticChunkIterator` today; it exists because every node has an iterator, and
+a unit test walks it directly against `get`.
 
 A chunk is the values at a window of indices, and `noncontiguous_chunk()` builds it without
 listing them. For a range expression it is `RangeExpr::slice(offset, offset + size, 1)`,
@@ -320,11 +355,11 @@ because chunk boundaries aren't known in advance.
 chunk is the next `chunk size` values by index, built with `noncontiguous_chunk()` like a
 static one. A CONTIGUOUS chunk is up to `chunk size` values from the current interval,
 taken from the range's interval groups (see Contiguous Chunking). Any chunk size from 1 to
-`usize::MAX` is valid. A NONCONTIGUOUS chunk ends at `cursor.saturating_add(chunk_size)`
+`u64::MAX` is valid. A NONCONTIGUOUS chunk ends at `cursor.saturating_add(chunk_size)`
 clamped to the value count, and a CONTIGUOUS chunk takes `chunk_size` clamped to the values
 left in its interval, so a size beyond the values that remain takes all of them (for
 CONTIGUOUS, the rest of the interval). (openjd-cli's
-adaptive size saturates at `usize::MAX` when a quick task has a huge
+adaptive size saturates at `u64::MAX` when a quick task has a huge
 `targetRuntimeSeconds`.)
 
 The chunk size can change at run time, where iteration cannot fail, so a NONCONTIGUOUS
@@ -356,8 +391,8 @@ CLI's `--task-params`).
 
 ### Chunk Override
 
-`new_with_chunk_override(space, Some(n))` overrides the `defaultTaskCount` for all chunk
-nodes. The override value is threaded through `make_leaf_node` → `make_chunk_node` and
+`new_with_chunk_override(space, Some(n))` overrides the `defaultTaskCount` of the chunked
+parameter. The override value is threaded through `make_leaf_node` → `make_chunk_node` and
 used in place of `chunks.default_task_count`. When an override is provided, adaptive
 chunking is suppressed (the parameter uses static chunking with the override size).
 
@@ -366,8 +401,8 @@ chunking is suppressed (the parameter uses static chunking with the override siz
 Two separate questions, tracked by two different flags.
 
 **Which path `Iterator::next` takes** is the `sequential` flag: adaptive chunking or
-contiguous chunking. Adaptive must be sequential because its chunk size can change
-part-way through a walk. Contiguous answers per index in O(log G), but its node iterator
+contiguous chunking, decided from the space's one `CHUNK[INT]` parameter. Adaptive must be
+sequential because its chunk size can change part-way through a walk. Contiguous answers per index in O(log G), but its node iterator
 walks the interval groups in O(1) per chunk, so both use the `node_iter` path. Every other space takes the random-access path, where
 `Iterator::next` is implemented as `get(current_index)`.
 
@@ -375,6 +410,27 @@ walks the interval groups in O(1) per chunk, so both use the `node_iter` path. E
 random access; an adaptive one does not, because chunk N is not a function of N.
 
 `len()` returns the exact count except for adaptive, which returns 0.
+
+### Counts Are 64-bit
+
+Every count and index of values, chunks, and tasks is a `u64`: the node lengths and
+indices, `StaticLayout`, the interval groups and their chunk arithmetic, the adaptive
+cursor and chunk size, `len()`, `get()`, the chunk override, and
+`ResolvedChunks::default_task_count`. A range expression is symbolic, so its count is
+independent of the pointer width, and on a 32-bit target such as wasm32 (openjd-for-js) a
+`usize` cannot count `"1-5000000000"`. Only an index into a list held in memory is converted
+to `usize` (`list_index`), and it is below the list's length, so it always fits. On 64-bit
+targets `u64` and `usize` have the same range, so chunk boundaries and chunk strings there
+are the same as when the counts were `usize`.
+
+`len()` is a `u64` rather than a `usize` for the same reason `std::fs::Metadata::len` is:
+the count describes something that is not held in memory. The type does not implement
+`ExactSizeIterator`, whose `len` must be an exact `usize`. `size_hint` returns the exact
+remaining count `(n, Some(n))` when it fits a `usize`, and otherwise `(usize::MAX, None)`,
+the bound `Iterator::size_hint` documents for a count beyond `usize`; it is never a
+truncated count. Adaptive chunking returns `(0, None)`. The remaining count is the length
+minus the items `Iterator::next` has returned since the last `reset`, on the sequential
+path as well as the random-access one.
 
 ## Design Decisions
 

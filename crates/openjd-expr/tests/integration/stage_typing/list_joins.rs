@@ -47,7 +47,7 @@ fn empty_list_beside_a_typed_empty_list_takes_its_type() {
     let mut p8 = SymbolTable::new();
     p8.set(
         "Param.B",
-        ExprValue::unresolved(ExprType::list(ExprType::STRING)),
+        ExprValue::unresolved(ExprType::list(ExprType::STRING).unwrap()),
     )
     .unwrap();
     let mut rt = SymbolTable::new();
@@ -122,7 +122,7 @@ fn list_of_range_lists_is_two_levels_deep() {
 
 #[test]
 fn concatenation_joins_inner_empty_lists() {
-    // F10 of audit round 1: `[[]] + [[1]]` was rejected ("Cannot
+    // F10 of audit round 1: `[[]] + [[1]]` must not be rejected ("Cannot
     // concatenate list[list[nulltype]] and list[list[int]]").
     // Concatenation uses the list literal's join (§2.1.3).
     let st = SymbolTable::new();
@@ -145,14 +145,14 @@ fn concatenation_joins_inner_empty_lists() {
 
 #[test]
 fn concatenation_with_an_empty_side_has_the_common_type() {
-    // H3 of audit round 2: `make_list` took the type from the elements, so
-    // an empty `list[float]` plus `[1]` was `list[int]` (2026-02 §2.1.3
-    // gives `list[float]`).
+    // H3 of audit round 2: an empty `list[float]` plus `[1]` is
+    // `list[float]` (2026-02 §2.1.3), not the `list[int]` that taking the
+    // type from the elements alone would give.
     let st = typed_empty("EF", ExprType::FLOAT);
     let v = eval("EF + [1]", &st);
     assert_eq!(v.expr_type(), tp("list[float]"));
     assert_eq!(v.to_display_string(), "[1.0]");
-    let st = typed_empty("EI", ExprType::list(ExprType::INT));
+    let st = typed_empty("EI", ExprType::list(ExprType::INT).unwrap());
     let v = eval("EI + [[]]", &st);
     assert_eq!(v.expr_type(), tp("list[list[int]]"));
     let expr = "(EI + [[]]) + [['a']]";
@@ -233,7 +233,7 @@ fn unresolved_concatenation_has_the_common_element_type() {
     ] {
         let args = args.map(tp);
         assert_eq!(
-            lib.derive_return_type("__add__", &args),
+            lib.derive_return_type("__add__", &args).unwrap(),
             Some(tp(ty)),
             "{args:?}"
         );
@@ -297,7 +297,7 @@ fn concatenation_with_an_any_operand_on_either_side_is_a_list_of_any() {
     for args in [["list[any]", "list[int]"], ["list[int]", "list[any]"]] {
         let args = args.map(tp);
         assert_eq!(
-            lib.derive_return_type("__add__", &args),
+            lib.derive_return_type("__add__", &args).unwrap(),
             Some(tp("list[any]")),
             "{args:?}"
         );
@@ -324,7 +324,7 @@ fn concatenation_with_an_operand_of_unknown_type_is_a_list_of_any() {
     ] {
         let args = args.map(tp);
         assert_eq!(
-            lib.derive_return_type("__add__", &args),
+            lib.derive_return_type("__add__", &args).unwrap(),
             Some(tp("list[any]")),
             "{args:?}"
         );
